@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ReplayCapture.Cli/ReplayCapture.Cli.csproj" />
+    <Project Path="src/ReplayCapture.Core/ReplayCapture.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ReplayCapture.Core.Tests/ReplayCapture.Core.Tests.csproj" />
+  </Folder>
+</Solution>

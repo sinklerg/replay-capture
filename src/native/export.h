@@ -1,0 +1,161 @@
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include "vendor/rnnoise/rnnoise.h"
+
+#define CHECK(call) do { hr = (call); if (FAILED(hr)) goto done; } while (0)
+#define UINT_ATTR(t, key, value) CHECK(IMFMediaType_SetUINT32(t, &key, value))
+#define GUID_ATTR(t, key, value) CHECK(IMFMediaType_SetGUID(t, &key, &value))
+
+static HRESULT writeSample(IMFSinkWriter *writer, DWORD index, const void *data, DWORD size,
+                           INT64 time, INT64 duration, bool key) {
+    IMFSample *sample = NULL;
+    IMFMediaBuffer *buffer = NULL;
+    HRESULT hr;
+    BYTE *dest;
+    CHECK(MFCreateMemoryBuffer(size, &buffer));
+    CHECK(IMFMediaBuffer_Lock(buffer, &dest, NULL, NULL));
+    memcpy(dest, data, size);
+    CHECK(IMFMediaBuffer_Unlock(buffer));
+    CHECK(IMFMediaBuffer_SetCurrentLength(buffer, size));
+    CHECK(MFCreateSample(&sample));
+    CHECK(IMFSample_AddBuffer(sample, buffer));
+    CHECK(IMFSample_SetSampleTime(sample, time));
+    CHECK(IMFSample_SetSampleDuration(sample, duration));
+    if (key) CHECK(IMFSample_SetUINT32(sample, &MFSampleExtension_CleanPoint, TRUE));
+    CHECK(IMFSinkWriter_WriteSample(writer, index, sample));
+done:
+    if (buffer) IMFMediaBuffer_Release(buffer);
+    if (sample) IMFSample_Release(sample);
+    return hr;
+}
+
+// Mix by QPC timestamps. Loopback can stop producing packets during silence.
+static void mix(Queue q, Packet **cursor, INT64 origin, INT64 offset, int count, int *sum) {
+    while (*cursor) {
+        Packet *p = *cursor;
+        INT64 position = (p->time - origin) * 48000 / 10000000 - offset;
+        if (position >= count) break;
+        int frames = p->size / 4;
+        const short *samples = (const short*)p->data;
+        int end = (int)min(count, position + frames);
+        for (int j = (int)max(0, position) * 2; j < end * 2; j++)
+            sum[j] += samples[j - position * 2] * p->volume;
+        if (position + frames > count) break;
+        *cursor = p == q.tail ? NULL : p->next;
+    }
+}
+
+// RNNoise returns the preceding 10 ms block. Prime once and flush with zeroes.
+typedef struct {
+    DenoiseState *net;
+    float level;
+} MicFilter;
+
+static void filterMic(MicFilter *filter, Queue q, Packet **cursor, INT64 origin,
+                      INT64 offset, INT64 total, float *filtered) {
+    int stereo[960] = {0};
+    float mono[480];
+    if (offset < total)
+        mix(q, cursor, origin, offset, (int)min(480, total-offset), stereo);
+    for (int i = 0; i < 480; ++i) mono[i] = (stereo[2*i] + stereo[2*i+1]) / 200.0f;
+    float speech = rnnoise_process_frame(filter->net, filtered, mono);
+    // Soften residual hiss in pauses. Recover within one block at speech onset.
+    float target = min(1.0f, 0.16f + 1.68f * speech);
+    float start = filter->level;
+    filter->level = target >= start ? target : start + 0.05f * (target - start);
+    for (int i = 0; i < 480; ++i)
+        filtered[i] *= start + (filter->level - start) * (i+1) / 480.0f;
+}
+
+static HRESULT mux(Clip *clip, WCHAR *path) {
+    MicFilter filter = {.level = 1.0f};
+    IMFSinkWriter *writer = NULL;
+    IMFMediaType *videoType = NULL, *audioType = NULL, *input = NULL;
+    DWORD vi, ai = 0;
+    HRESULT hr;
+    bool audio = clip->audioEnabled[0] || clip->audioEnabled[1];
+    CHECK(MFCreateSinkWriterFromURL(path, NULL, NULL, &writer));
+    CHECK(MFCreateMediaType(&videoType));
+    GUID_ATTR(videoType, MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    GUID_ATTR(videoType, MF_MT_SUBTYPE, MFVideoFormat_H264);
+    UINT_ATTR(videoType, MF_MT_AVG_BITRATE, clip->bitrate);
+    UINT_ATTR(videoType, MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    CHECK(IMFMediaType_SetUINT64(videoType, &MF_MT_FRAME_SIZE, ((UINT64)clip->width << 32) | clip->height));
+    CHECK(IMFMediaType_SetUINT64(videoType, &MF_MT_FRAME_RATE, ((UINT64)clip->fps << 32) | 1));
+    CHECK(IMFSinkWriter_AddStream(writer, videoType, &vi));
+    CHECK(IMFSinkWriter_SetInputMediaType(writer, vi, videoType, NULL));
+    if (audio) {
+        CHECK(MFCreateMediaType(&audioType));
+        GUID_ATTR(audioType, MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        GUID_ATTR(audioType, MF_MT_SUBTYPE, MFAudioFormat_AAC);
+        UINT_ATTR(audioType, MF_MT_AUDIO_NUM_CHANNELS, 2);
+        UINT_ATTR(audioType, MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        UINT_ATTR(audioType, MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
+        UINT_ATTR(audioType, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 20000);
+        CHECK(IMFSinkWriter_AddStream(writer, audioType, &ai));
+        CHECK(MFCreateMediaType(&input));
+        CHECK(MFInitMediaTypeFromWaveFormatEx(input, &pcm, sizeof(pcm)));
+        CHECK(IMFSinkWriter_SetInputMediaType(writer, ai, input, NULL));
+    }
+    CHECK(IMFSinkWriter_BeginWriting(writer));
+    INT64 origin = clip->video.head->time;
+    INT64 offset = 0;
+    INT64 total = (clip->end - origin) * 48000 / 10000000;
+    Packet *cursor[2] = {clip->sound[0].head, clip->sound[1].head};
+    float voice[480];
+    if (clip->denoise && clip->sound[1].head) {
+        filter.net = rnnoise_create(NULL);
+        if (!filter.net) { hr = E_OUTOFMEMORY; goto done; }
+        filterMic(&filter, clip->sound[1], &cursor[1], origin, 0, total, voice);
+    }
+    for (Packet *p = clip->video.head; p;) {
+        Packet *next = p == clip->video.tail ? NULL : p->next;
+        INT64 end = next ? next->time : clip->end;
+        CHECK(writeSample(writer, vi, p->data, p->size, p->time - origin, end - p->time, p->key));
+        INT64 frames = (end - origin) * 48000 / 10000000;
+        while (audio && offset < frames) {
+            int sum[4096] = {0};
+            short samples[4096];
+            int count = filter.net ? (int)min(480, total - offset) : (int)min(2048, frames - offset);
+            mix(clip->sound[0], &cursor[0], origin, offset, count, sum);
+            if (filter.net) {
+                filterMic(&filter, clip->sound[1], &cursor[1], origin, offset+480, total, voice);
+                for (int j = 0; j < count; ++j) {
+                    int sample = (int)(voice[j] * 100.0f);
+                    sum[j*2] += sample;
+                    sum[j*2+1] += sample;
+                }
+            } else mix(clip->sound[1], &cursor[1], origin, offset, count, sum);
+            for (int j = 0; j < count * 2; j++) samples[j] = (short)max(-32768, min(32767, sum[j]/100));
+            INT64 time = offset * 10000000 / 48000;
+            offset += count;
+            CHECK(writeSample(writer, ai, samples, count * 4, time, offset * 10000000 / 48000 - time, true));
+        }
+        p = next;
+    }
+    CHECK(IMFSinkWriter_Finalize(writer));
+done:
+    if (filter.net) rnnoise_destroy(filter.net);
+    if (input) IMFMediaType_Release(input);
+    if (audioType) IMFMediaType_Release(audioType);
+    if (videoType) IMFMediaType_Release(videoType);
+    if (writer) IMFSinkWriter_Release(writer);
+    return hr;
+}
+
+static HRESULT exportClip(Clip *clip) {
+    WCHAR tmp[MAX_PATH];
+    swprintf_s(tmp, MAX_PATH, L"%s.tmp.mp4", clip->path);
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(hr)) return hr;
+    hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    if (SUCCEEDED(hr)) {
+        hr = mux(clip, tmp);
+        MFShutdown();
+        if (SUCCEEDED(hr) && !MoveFileW(tmp, clip->path)) hr = HRESULT_FROM_WIN32(GetLastError());
+        if (FAILED(hr)) DeleteFileW(tmp);
+    }
+    CoUninitialize();
+    return hr;
+}

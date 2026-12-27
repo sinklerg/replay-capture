@@ -1,0 +1,55 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include <commctrl.h>
+1 ICON "replay.ico"
+1 RT_MANIFEST "app.manifest"
+201 RCDATA "vendor\\rnnoise\\COPYING"
+#define LISTSTYLE CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP
+#define SWITCH BS_AUTOCHECKBOX | WS_TABSTOP
+100 DIALOGEX 0,0,320,266
+STYLE DS_SETFONT | DS_CENTER | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN
+CAPTION "Replay Capture"
+FONT 10, "Segoe UI"
+BEGIN
+ CONTROL "", 126, "Static", SS_OWNERDRAW, 13, 10, 23, 20
+ LTEXT "Мгновенный повтор", 127, 42, 6, 166, 16, SS_CENTERIMAGE
+ CONTROL "", 123, "Static", SS_OWNERDRAW, 43, 26, 4, 3
+ LTEXT "Запись выключена", 101, 51, 21, 166, 12, SS_CENTERIMAGE
+ PUSHBUTTON "Включить", 118, 224, 10, 82, 20
+ CONTROL "", 121, "Static", SS_OWNERDRAW, 14, 39, 292, 1
+ LTEXT "Источник", -1, 14, 46, 70, 11
+ CONTROL "Только окно (с рамкой)", 120, "Button", SWITCH, 80, 44, 115, 14
+ COMBOBOX 102, 14, 59, 179, 123, LISTSTYLE
+ LTEXT "Клавиша сохранения", -1, 202, 46, 104, 11
+ PUSHBUTTON "F8", 112, 202, 59, 104, 14
+ LTEXT "Качество видео", 128, 14, 81, 110, 11
+ CONTROL "Экономное", 130, "Button", BS_RADIOBUTTON | WS_GROUP | WS_TABSTOP, 14, 94, 58, 18
+ CONTROL "Среднее", 131, "Button", BS_RADIOBUTTON | WS_TABSTOP, 73, 94, 58, 18
+ CONTROL "Высокое", 132, "Button", BS_RADIOBUTTON | WS_TABSTOP, 132, 94, 58, 18
+ CONTROL "Максимум", 133, "Button", BS_RADIOBUTTON | WS_TABSTOP, 191, 94, 58, 18
+ CONTROL "Своё", 134, "Button", BS_RADIOBUTTON | WS_TABSTOP, 250, 94, 56, 18
+ LTEXT "Разрешение", -1, 14, 119, 62, 11, WS_GROUP
+ LTEXT "Кадров/с", -1, 84, 119, 46, 11
+ LTEXT "Мбит/с", -1, 137, 119, 48, 11
+ LTEXT "Длина клипа", -1, 190, 119, 55, 11
+ LTEXT "Лимит ОЗУ", -1, 251, 119, 57, 11
+ COMBOBOX 103, 14, 131, 63, 95, LISTSTYLE
+ COMBOBOX 104, 84, 131, 46, 65, LISTSTYLE
+ COMBOBOX 105, 137, 131, 46, 180, LISTSTYLE
+ COMBOBOX 106, 190, 131, 54, 150, LISTSTYLE
+ COMBOBOX 107, 251, 131, 55, 125, LISTSTYLE
+ CONTROL "", 122, "Static", SS_OWNERDRAW, 14, 154, 292, 1
+ CONTROL "Громкость системы", 108, "Button", SWITCH, 14, 160, 105, 14
+ RTEXT "100%", 135, 120, 160, 32, 14, SS_CENTERIMAGE
+ CONTROL "Громкость системы", 109, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 12, 175, 142, 14
+ CONTROL "Громкость микрофона", 110, "Button", SWITCH, 168, 160, 105, 14
+ RTEXT "100%", 136, 274, 160, 32, 14, SS_CENTERIMAGE
+ CONTROL "Громкость микрофона", 111, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 166, 175, 142, 14
+ CONTROL "Шумоподавление", 125, "Button", SWITCH, 168, 191, 138, 14
+ CONTROL "Запуск с Windows", 113, "Button", SWITCH, 14, 191, 138, 14
+ CONTROL "", 129, "Static", SS_OWNERDRAW, 14, 212, 292, 1
+ PUSHBUTTON "", 116, 14, 217, 245, 17
+ PUSHBUTTON "Обзор", 115, 264, 217, 42, 17
+ PUSHBUTTON "Сохранить клип", 117, 204, 238, 102, 20
+ LTEXT "", 119, 14, 238, 185, 20, SS_CENTERIMAGE
+END

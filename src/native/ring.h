@@ -1,0 +1,95 @@
+// The capture thread owns each queue. Export retains only the selected packets.
+typedef struct Packet {
+    struct Packet *next;
+    LONG refs;
+    INT64 time;
+    DWORD size;
+    bool key;
+    BYTE volume;
+    BYTE data[];
+} Packet;
+
+typedef struct {
+    Packet *head, *tail;
+    size_t bytes;
+} Queue;
+
+typedef struct {
+    Queue video, sound[2];
+    UINT width, height, fps, bitrate;
+    bool audioEnabled[2];
+    bool denoise;
+    INT64 end;
+    WCHAR path[MAX_PATH];
+} Clip;
+
+static Clip ring;
+static INT64 frequency, history;
+static INT64 pausedAt, excludedTime, resumedAt;
+static size_t limitBytes;
+
+static INT64 now(void) {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart / frequency * 10000000 + (t.QuadPart % frequency) * 10000000 / frequency;
+}
+
+static INT64 replayTime(void) {
+    return (pausedAt ? pausedAt : now()) - excludedTime;
+}
+
+static bool append(Queue *q, INT64 time, bool key, const void *data, DWORD size) {
+    Packet *p = malloc(sizeof(Packet) + size);
+    if (!p) return false;
+    p->refs = 1;
+    p->time = time;
+    p->key = key;
+    p->volume = 100;
+    p->size = size;
+    p->next = NULL;
+    if (data) memcpy(p->data, data, size);
+    else memset(p->data, 0, size);
+    if (q->tail) q->tail->next = p;
+    else q->head = p;
+    q->tail = p;
+    q->bytes += sizeof(Packet) + size;
+    return true;
+}
+
+static void pop(Queue *q) {
+    Packet *p = q->head;
+    if (p == q->tail) q->tail = q->head = NULL;
+    else q->head = p->next;
+    q->bytes -= sizeof(Packet) + p->size;
+    if (!InterlockedDecrement(&p->refs)) free(p);
+}
+
+static void clearClip(Clip *clip) {
+    while (clip->video.head) pop(&clip->video);
+    for (int i = 0; i < 2; i++)
+        while (clip->sound[i].head) pop(&clip->sound[i]);
+}
+
+static void retain(Queue q) {
+    for (Packet *p = q.head; p; p = p->next) {
+        InterlockedIncrement(&p->refs);
+        if (p == q.tail) break;
+    }
+}
+
+static size_t used(void) {
+    return ring.video.bytes + ring.sound[0].bytes + ring.sound[1].bytes;
+}
+
+static void trim(INT64 end) {
+    Queue *video = &ring.video;
+    while (video->head && (video->head->time < end - history - 10000000 ||
+           used() > limitBytes || !video->head->key)) {
+        pop(video);
+    }
+    INT64 cutoff = video->head ? video->head->time : end - 1000000;
+    for (int i = 0; i < 2; i++) {
+        Queue *q = &ring.sound[i];
+        while (q->head && (q->head->time < cutoff - 1000000 || used() > limitBytes)) pop(q);
+    }
+}
