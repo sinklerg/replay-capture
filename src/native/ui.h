@@ -111,7 +111,7 @@ static void drawControl(HWND control, HDC dc) {
     COLORREF surface = hover ? HOVER : PANEL;
     COLORREF edge = focus ? ACCENT : hover ? MUTED : LINE;
     COLORREF color = active ? INK : LABEL;
-    if (id >= 130 && id <= 134) {
+    if ((id >= 130 && id <= 134) || id == 137 || id == 138) {
         checked = SendMessageW(control, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (checked) surface = RGB(36,50,16);
         box(dc, r, surface, focus ? INK : surface, 1);
@@ -148,7 +148,7 @@ static void drawControl(HWND control, HDC dc) {
         r.left += px(10);
         r.right -= px(23);
         label(dc, r, text, color, DT_END_ELLIPSIS);
-    } else if (id == 108 || id == 110 || id == 113 || id == 120 || id == 125) {
+    } else if (id == 108 || id == 110 || id == 113 || id == 120 || id == 125 || id == 142) {
         checked = SendMessageW(control, BM_GETCHECK, 0, 0) == BST_CHECKED;
         COLORREF fill = checked ? (active ? ACCENT : RGB(86,120,34)) : (hover ? MUTED : RGB(82,82,82));
         RECT track = {0, middle-px(8), px(29), middle+px(8)};
@@ -168,7 +168,7 @@ static void drawControl(HWND control, HDC dc) {
         label(dc, r, text, stroke, DT_PATH_ELLIPSIS);
     } else {
         bool pressed = (SendMessageW(control, BM_GETSTATE, 0, 0) & BST_PUSHED) != 0;
-        if ((id == 118 && !running) || (id == 117 && active)) {
+        if (active && ((id == 118 && !running) || (id == 117 && !ring.live))) {
             surface = pressed ? RGB(97,151,0) : hover ? RGB(146,211,24) : ACCENT;
             edge = focus ? INK : surface;
             color = BG;
@@ -244,12 +244,11 @@ static void initAppearance(void) {
     style.lfHeight = -px(12);
     style.lfWeight = FW_NORMAL;
     hintFont = CreateFontIndirectW(&style);
-    SendDlgItemMessageW(window, 127, WM_SETFONT, (WPARAM)heading, FALSE);
     SendDlgItemMessageW(window, 128, WM_SETFONT, (WPARAM)strong, FALSE);
     SendDlgItemMessageW(window, 119, WM_SETFONT, (WPARAM)hintFont, FALSE);
-    for (int id = 102; id <= 134; ++id) {
+    for (int id = 102; id <= 142; ++id) {
         HWND child = GetDlgItem(window, id);
-        if (!child || id == 119 || (id > 120 && id != 125 && id < 130)) continue;
+        if (!child || id == 119 || id == 135 || id == 136 || (id > 120 && id != 125 && id < 130)) continue;
         if (id == 109 || id == 111) {
             SendMessageW(child, TBM_SETRANGE, FALSE, MAKELPARAM(0, 150));
             SendMessageW(child, TBM_SETPAGESIZE, 0, 10);

@@ -4,6 +4,60 @@
 #include <stdio.h>
 #define VERIFY(x) do { if (!(x)) { fprintf(stderr, "failed: %s\n", #x); return 1; } } while (0)
 
+static DWORD WINAPI testWriter(void *arg) {
+    return (DWORD)exportClip((Clip*)arg);
+}
+
+static int testContinuous(WCHAR *folderPath, INT64 base) {
+    Clip source = ring;
+    ring.video = ring.sound[0] = ring.sound[1] = (Queue){0};
+    ring.live = true;
+    ring.end = 0;
+    ring.audioEnabled[0] = true;
+    history = 10000000;
+    limitBytes = 1024;
+    Clip file = ring;
+    swprintf_s(file.path, MAX_PATH, L"%s\\continuous-%u.mp4", folderPath, GetCurrentProcessId());
+    stream.ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+    VERIFY(stream.ready);
+    HANDLE worker = CreateThread(NULL, 0, testWriter, &file, 0, NULL);
+    VERIFY(worker);
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        INT64 shift = repeat * 30000000LL;
+        Packet *mic = source.sound[1].head;
+        int frames = 0;
+        for (Packet *p = source.video.head; p; p = p->next) {
+            VERIFY(append(&ring.video, p->time + shift, p->key, p->data, p->size));
+            trim(p->time + shift);
+            VERIFY(ring.video.tail);
+            while (mic && mic->time < p->time + 166667) {
+                VERIFY(append(&ring.sound[1], mic->time + shift, false, mic->data, mic->size));
+                mic = mic->next;
+            }
+            if (++frames % 17 == 0) {
+                VERIFY(sendBatch(0));
+                VERIFY(!used());
+                Sleep(18);
+            }
+        }
+    }
+    VERIFY(sendBatch(base + 60000000));
+    VERIFY(WaitForSingleObject(worker, 30000) == WAIT_OBJECT_0);
+    DWORD status;
+    VERIFY(GetExitCodeThread(worker, &status));
+    CloseHandle(worker);
+    printf("Continuous 360 frames with AAC: %08X\n", status);
+    VERIFY(SUCCEEDED((HRESULT)status));
+    VERIFY(!file.video.head && !stream.pending.video.head);
+    clearClip(&file);
+    closeStream();
+    ring = source;
+    discardSaved(base + 10000000);
+    VERIFY(ring.video.head && ring.video.head->key && ring.video.head->time == base + 10000000);
+    VERIFY(ring.sound[1].head && ring.sound[1].head->time == base + 10000000);
+    return 0;
+}
+
 int wmain(int argc, WCHAR **argv) {
     VERIFY(argc == 2);
     // Export must preserve the separate levels before and after a live adjustment.
@@ -74,6 +128,7 @@ int wmain(int argc, WCHAR **argv) {
     HRESULT result = exportClip(&ring);
     printf("Export test-%u.mp4: %08X, %.3f s\n", GetCurrentProcessId(), (UINT)result, (now()-begin)/1e7);
     VERIFY(SUCCEEDED(result));
+    VERIFY(testContinuous(argv[1], base) == 0);
     clearClip(&ring);
     VERIFY(!used());
     return 0;

@@ -18,7 +18,8 @@ typedef struct {
     Queue video, sound[2];
     UINT width, height, fps, bitrate;
     bool audioEnabled[2];
-    bool denoise;
+    bool denoise, live;
+    UINT session;
     INT64 end;
     WCHAR path[MAX_PATH];
 } Clip;
@@ -82,6 +83,7 @@ static size_t used(void) {
 }
 
 static void trim(INT64 end) {
+    if (ring.live) return;
     Queue *video = &ring.video;
     while (video->head && (video->head->time < end - history - 10000000 ||
            used() > limitBytes || !video->head->key)) {
@@ -91,5 +93,16 @@ static void trim(INT64 end) {
     for (int i = 0; i < 2; i++) {
         Queue *q = &ring.sound[i];
         while (q->head && (q->head->time < cutoff - 1000000 || used() > limitBytes)) pop(q);
+    }
+}
+
+// Keep everything captured while the previous snapshot was being written.
+static void discardSaved(INT64 boundary) {
+    while (ring.video.head && (ring.video.head->time < boundary || !ring.video.head->key))
+        pop(&ring.video);
+    for (int i = 0; i < 2; ++i) {
+        Queue *q = &ring.sound[i];
+        while (q->head && q->head->time + (INT64)(q->head->size / 4)*10000000/48000 <= boundary)
+            pop(q);
     }
 }

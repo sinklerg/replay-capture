@@ -30,11 +30,14 @@ static int lengths[] = {15, 30, 60, 120, 180, 300, 600, 1200};
 static int limits[] = {128, 256, 512, 1024, 2048, 4096};
 static DWORD setting(int id, DWORD fallback);
 #include "bindings.h"
+static HWND targetWindow(void);
+#include "feedback.h"
 
 static void notify(const WCHAR *text, bool error) {
+    if (error) feedback(text, true, true);
     SetDlgItemTextW(window, 119, text);
     tray.uFlags = NIF_INFO;
-    tray.dwInfoFlags = error ? NIIF_ERROR : NIIF_INFO;
+    tray.dwInfoFlags = (error ? NIIF_ERROR : NIIF_INFO) | NIIF_NOSOUND;
     wcscpy_s(tray.szInfoTitle, ARRAYSIZE(tray.szInfoTitle), L"Replay Capture");
     wcsncpy_s(tray.szInfo, ARRAYSIZE(tray.szInfo), text, _TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY, &tray);
@@ -122,6 +125,8 @@ static void chooseQuality(UINT quality) {
 }
 
 static void saveSettings(void) {
+    DWORD sound = IsDlgButtonChecked(window, 142);
+    RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS, L"Option142", REG_DWORD, &sound, sizeof(sound));
     DWORD noise = IsDlgButtonChecked(window, 125);
     RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS, L"Option125", REG_DWORD, &noise, sizeof(noise));
     RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS, L"Option124", REG_DWORD, &profile, sizeof(profile));
@@ -189,6 +194,7 @@ static void refreshSources(void) {
 }
 
 static void loadSettings(void) {
+    CheckDlgButton(window, 142, setting(142, 1) != 0);
     refreshSources();
     CheckDlgButton(window, 120, windowCapture && setting(120, 0) == 1);
     loadList(103, heights, ARRAYSIZE(heights), 2, L"%dp");
@@ -246,7 +252,16 @@ static void audioControls(void) {
 }
 
 static void controls(void) {
+    CheckRadioButton(window, 137, 138, ring.live ? 138 : 137);
+    EnableWindow(GetDlgItem(window, 137), !running && !saving);
+    EnableWindow(GetDlgItem(window, 138), !running && !saving);
+    EnableWindow(GetDlgItem(window, 115), !(ring.live && (running || saving)));
+    EnableWindow(GetDlgItem(window, 118), running || !saving);
     for (int id = 102; id <= 112; id++) EnableWindow(GetDlgItem(window, id), !running);
+    if (ring.live) {
+        EnableWindow(GetDlgItem(window, 106), FALSE);
+        EnableWindow(GetDlgItem(window, 107), FALSE);
+    }
     for (int id = 130; id <= 134; id++) EnableWindow(GetDlgItem(window, id), !running);
     EnableWindow(GetDlgItem(window, 120), !running);
     SetWindowPos(GetDlgItem(window, 120), NULL, 0, 0, 0, 0,
@@ -254,15 +269,18 @@ static void controls(void) {
         (windowCapture && targetWindow() ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     audioControls();
     InvalidateRect(GetDlgItem(window, 123), NULL, FALSE);
-    EnableWindow(GetDlgItem(window, 117), running && !queued.video.head);
-    SetDlgItemTextW(window, 118, running ? L"Остановить" : L"Включить");
-    SetDlgItemTextW(window, 101, running ? L"Запуск захвата…" : L"Запись выключена");
+    EnableWindow(GetDlgItem(window, 117), ring.live || (running && !queued.video.head));
+    SetDlgItemTextW(window, 117, ring.live ? L"Открыть папку" : L"Сохранить клип");
+    SetDlgItemTextW(window, 118, running ? L"Остановить" : ring.live ? L"Начать запись" : L"Включить");
+    SetDlgItemTextW(window, 101, running ? L"Запуск захвата…" :
+                    saving ? L"Завершение записи…" : L"Запись выключена");
     if (!saving) {
         const WCHAR *note = L"При закрытии окна запись продолжится в трее.";
         if (targetWindow()) note = IsDlgButtonChecked(window, 120)
             ? L"Windows может показывать рамку вокруг окна."
             : L"Видимая область игры. При смене окна — пауза.";
-        if (bufferEstimate() > (UINT)limits[selected(107)])
+        if (ring.live) note = L"Запись на диск до остановки или заполнения диска.";
+        else if (bufferEstimate() > (UINT)limits[selected(107)])
             note = L"Мало ОЗУ для полной длины. Увеличьте лимит.";
         SetDlgItemTextW(window, 119, note);
     }
@@ -270,6 +288,11 @@ static void controls(void) {
 }
 
 static void stop(void) {
+    if (running && ring.live && stream.ready) {
+        collectAudio();
+        sendBatch(max(replayTime(), video.lastFrame + 1));
+        feedback(L"Завершение записи…", false, false);
+    }
     running = false;
     KillTimer(window, 1);
     unregisterBinding();
@@ -290,10 +313,32 @@ static bool onFrame(ScreenCapture *source, ScreenCaptureFrame *frame) {
     return true;
 }
 
+static void beginExport(Clip snapshot);
+
+static void nameClip(Clip *clip) {
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    WCHAR name[48];
+    StrFormat(name, L"%s-%04d%02d%02d-%02d%02d%02d-%03d", clip->live ? L"Recording" : L"Replay",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    StrFormat(clip->path, L"%s\\%s.mp4", folder, name);
+    for (UINT n = 2; (saving && !_wcsicmp(clip->path, job.path)) ||
+         GetFileAttributesW(clip->path) != INVALID_FILE_ATTRIBUTES; ++n)
+        StrFormat(clip->path, L"%s\\%s-%u.mp4", folder, name, n);
+}
+
 static void start(void) {
+    if (saving || running) return;
     HWND target = targetWindow();
     if (assigningKey) finishBinding(L"");
     saveSettings();
+    if (ring.live) {
+        SHCreateDirectoryExW(NULL, folder, NULL);
+        if (!diskSpaceOK(folder)) {
+            notify(L"Проверьте папку и свободное место на диске.", true);
+            return;
+        }
+    }
     if (!registerBinding()) {
         notify(L"Клавиша уже занята. Выберите другую.", true);
         return;
@@ -326,16 +371,25 @@ static void start(void) {
         if (enabled && !openAudio(&inputs[i], i == 1)) goto failed;
         inputs[i].volume = (BYTE)volume(109 + i*2);
     }
+    ring.session++;
+    ring.end = 0;
+    if (ring.live) {
+        error = L"Не удалось создать очередь записи.";
+        stream.ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!stream.ready) goto failed;
+        nameClip(&ring);
+        beginExport(ring);
+    }
     running = true;
     if (capture.Item) ScreenCapture_Start(&capture, true, false, false);
     else if (!startClock(window)) {
         error = L"Не удалось запустить таймер захвата.";
         goto failed;
     }
-    SetTimer(window, 1, inputs[0].reader || inputs[1].reader ? 60 : 500, NULL);
+    SetTimer(window, 1, inputs[0].reader || inputs[1].reader ? 60 : ring.live ? 200 : 500, NULL);
     controls();
     WCHAR info[160];
-    StrFormat(info, L"%s — сохранить клип", keyName);
+    StrFormat(info, ring.live ? L"%s — остановить и сохранить" : L"%s — сохранить клип", keyName);
     SetDlgItemTextW(window, 119, info);
     return;
 failed:
@@ -353,7 +407,7 @@ static DWORD WINAPI saveWorker(void *unused) {
 static void beginExport(Clip snapshot) {
     job = snapshot;
     saving = true;
-    SetDlgItemTextW(window, 119, L"Сохранение MP4…");
+    if (!job.live) feedback(L"Сохранение повтора…", false, false);
     HANDLE thread = CreateThread(NULL, 0, saveWorker, NULL, 0, NULL);
     if (thread) CloseHandle(thread);
     else {
@@ -362,8 +416,14 @@ static void beginExport(Clip snapshot) {
     }
 }
 
+static void updateTime(void);
+
 static void save(void) {
     if (!running || exiting) return;
+    if (ring.live) {
+        stop();
+        return;
+    }
     if (queued.video.head) {
         notify(L"Два клипа уже сохраняются. Дождитесь завершения.", true);
         return;
@@ -384,24 +444,27 @@ static void save(void) {
         return;
     }
     Clip snapshot = ring;
+    if (saving) {
+        Packet *p = snapshot.video.head;
+        while (p && (p->time < job.end || !p->key)) p = p->next;
+        if (!p) {
+            feedback(L"Предыдущий клип ещё сохраняется…", false, false);
+            return;
+        }
+        snapshot.video.head = p;
+    }
     snapshot.end = max(end, snapshot.video.tail->time + 1);
-    SYSTEMTIME t;
-    GetLocalTime(&t);
-    WCHAR name[48];
-    StrFormat(name, L"Replay-%04d%02d%02d-%02d%02d%02d-%03d",
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
-    StrFormat(snapshot.path, L"%s\\%s.mp4", folder, name);
-    for (UINT n = 2; (saving && !_wcsicmp(snapshot.path, job.path)) ||
-         GetFileAttributesW(snapshot.path) != INVALID_FILE_ATTRIBUTES; ++n)
-        StrFormat(snapshot.path, L"%s\\%s-%u.mp4", folder, name, n);
+    nameClip(&snapshot);
+    video.forceKey = true;
     retain(snapshot.video);
     retain(snapshot.sound[0]);
     retain(snapshot.sound[1]);
     if (saving) {
         queued = snapshot;
         EnableWindow(GetDlgItem(window, 117), FALSE);
-        SetDlgItemTextW(window, 119, L"Второй клип в очереди на сохранение.");
+        feedback(L"Второй клип в очереди на сохранение.", false, false);
     } else beginExport(snapshot);
+    updateTime();
 }
 
 static void hotkeyPressed(void) {
@@ -421,14 +484,33 @@ static void trayMenu(void) {
     GetCursorPos(&pt);
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 201, L"Настройки");
-    AppendMenuW(menu, MF_STRING, 118, running ? L"Остановить" : L"Включить");
-    AppendMenuW(menu, running && !queued.video.head ? MF_STRING : MF_GRAYED, 117, L"Сохранить клип");
+    AppendMenuW(menu, running || !saving ? MF_STRING : MF_GRAYED, 118,
+        running ? (ring.live ? L"Остановить и сохранить" : L"Остановить") :
+                  (ring.live ? L"Начать запись" : L"Включить"));
+    if (!ring.live) AppendMenuW(menu, running && !queued.video.head ? MF_STRING : MF_GRAYED, 117, L"Сохранить клип");
     AppendMenuW(menu, MF_STRING, 116, L"Папка клипов");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, 202, L"Выход");
     SetForegroundWindow(window);
     TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, window, NULL);
     DestroyMenu(menu);
+}
+
+static void updateTime(void) {
+    INT64 t = replayTime();
+    INT64 first = ring.live ? stream.firstFrame : ring.video.head ? ring.video.head->time : 0;
+    // Reset immediately. Until the MP4 succeeds, keep the old frames for a retry.
+    bool pending = !ring.live && saving;
+    if (pending) first = max(first, queued.video.head ? queued.end : job.end);
+    int seconds = first && t > first ? (int)((t-first)/10000000) : 0;
+    WCHAR text[128];
+    if (pausedAt) wcscpy_s(text, ARRAYSIZE(text), L"Пауза · игра неактивна");
+    else if (!first && !video.lastFrame) wcscpy_s(text, ARRAYSIZE(text), L"Ожидание кадров…");
+    else if (ring.live) StrFormat(text, L"На диск   %02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60);
+    else if (pending) StrFormat(text, L"Повтор   %d:%02d  ·  Сохранение…", seconds/60, seconds%60);
+    else StrFormat(text, L"Повтор   %d:%02d  ·  %u МБ", seconds/60, seconds%60, (UINT)(used() >> 20));
+    InvalidateRect(GetDlgItem(window, 123), NULL, FALSE);
+    SetDlgItemTextW(window, 101, text);
 }
 
 static void tick(void) {
@@ -439,19 +521,35 @@ static void tick(void) {
         notify(L"Устройство звука отключено. Включите запись заново.", true);
         return;
     }
+    if (ring.live) {
+        if (capture.Item && video.lastFrame && replayTime() - video.lastFrame >= 10000000 &&
+            !submitSurface(&video, replayTime())) {
+            stop();
+            notify(L"Ошибка NVENC. Запись остановлена.", true);
+            return;
+        }
+        bool first = !stream.firstFrame && ring.video.head;
+        if (!sendBatch(0)) {
+            stop();
+            notify(L"Диск не успевает записывать видео. Запись остановлена.", true);
+            return;
+        }
+        if (first) feedback(L"Запись на диск началась", false, false);
+        if (GetTickCount64() >= stream.nextDiskCheck) {
+            stream.nextDiskCheck = GetTickCount64() + 1000;
+            if (!diskSpaceOK(folder)) {
+                stop();
+                notify(L"Мало места на диске. Запись остановлена.", true);
+                return;
+            }
+        }
+    }
     INT64 t = now();
     if (t - last < 5000000) return;
     last = t;
     t = replayTime();
     trim(t);
-    if (!IsWindowVisible(window)) return;
-    WCHAR text[128];
-    int seconds = ring.video.head ? (int)((t - ring.video.head->time) / 10000000) : 0;
-    if (pausedAt) wcscpy_s(text, ARRAYSIZE(text), L"Пауза · игра неактивна");
-    else if (!ring.video.head) wcscpy_s(text, ARRAYSIZE(text), L"Ожидание кадров от источника…");
-    else StrFormat(text, L"Запись   %d:%02d  ·  %u МБ", seconds/60, seconds%60, (UINT)(used() >> 20));
-    InvalidateRect(GetDlgItem(window, 123), NULL, FALSE);
-    SetDlgItemTextW(window, 101, text);
+    if (IsWindowVisible(window)) updateTime();
 }
 
 static INT_PTR CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
@@ -529,16 +627,25 @@ static INT_PTR CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         return TRUE;
     case WM_SAVED: {
         saving = false;
-        EnableWindow(GetDlgItem(window, 117), running);
+        if (job.live) {
+            closeStream();
+            if (running) stop();
+        }
+        if (running && SUCCEEDED((HRESULT)w) && ring.session == job.session) discardSaved(job.end);
+        if (!running) controls();
+        else EnableWindow(GetDlgItem(window, 117), TRUE);
         WCHAR text[200];
         if (SUCCEEDED((HRESULT)w))
-            StrFormat(text, L"Сохранён • %s", wcsrchr(job.path, L'\\') + 1);
+            StrFormat(text, job.live ? L"Запись сохранена  ·  %s" : L"Повтор сохранён  ·  %s", wcsrchr(job.path, L'\\') + 1);
+        else if ((HRESULT)w == HRESULT_FROM_WIN32(ERROR_NO_DATA))
+            StrFormat(text, L"Нет кадров. Файл не создан.");
         else StrFormat(text, L"Ошибка 0x%08X. Проверьте папку и место на диске.", (UINT)w);
-        notify(text, FAILED((HRESULT)w));
+        feedback(text, FAILED((HRESULT)w), true);
         if (queued.video.head) {
             beginExport(queued);
             queued = (Clip){0};
         } else if (exiting) DestroyWindow(hwnd);
+        if (running) updateTime();
         return TRUE;
     }
     case WM_INPUT:
@@ -553,6 +660,17 @@ static INT_PTR CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         return TRUE;
     case WM_COMMAND:
         if (exiting) return TRUE;
+        if (HIWORD(w) == BN_CLICKED && (LOWORD(w) == 137 || LOWORD(w) == 138)) {
+            if (!running && !saving) {
+                ring.live = LOWORD(w) == 138;
+                controls();
+            }
+            return TRUE;
+        }
+        if (LOWORD(w) == 142 && HIWORD(w) == BN_CLICKED) {
+            saveSettings();
+            return TRUE;
+        }
         if (HIWORD(w) == CBN_DROPDOWN && LOWORD(w) == 102) refreshSources();
         if (HIWORD(w) == CBN_CLOSEUP) InvalidateRect((HWND)l, NULL, FALSE);
         if (!running && HIWORD(w) == BN_CLICKED && LOWORD(w) >= 130 && LOWORD(w) <= 134) {
@@ -579,11 +697,13 @@ static INT_PTR CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
             }
             break;
         case 115: browse(); break;
+        case 117:
+            if (!ring.live) { save(); break; }
+            // fall through
         case 116:
             SHCreateDirectoryExW(hwnd, folder, NULL);
             ShellExecuteW(hwnd, L"open", folder, NULL, NULL, SW_SHOWNORMAL);
             break;
-        case 117: save(); break;
         case 118:
             if (running) stop();
             else start();
@@ -606,6 +726,7 @@ static INT_PTR CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         ShowWindow(hwnd, SW_HIDE);
         return TRUE;
     case WM_DESTROY:
+        if (popup) DestroyWindow(popup);
         Shell_NotifyIconW(NIM_DELETE, &tray);
         PostQuitMessage(0);
         return TRUE;

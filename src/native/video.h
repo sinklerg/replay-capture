@@ -16,7 +16,8 @@ typedef struct {
     NV_ENC_REGISTERED_PTR registered;
     NV_ENC_OUTPUT_PTR output;
     UINT width, height;
-    INT64 nextTime, lastKey;
+    INT64 nextTime, lastKey, lastFrame;
+    bool forceKey;
 } Video;
 
 static Video video;
@@ -198,14 +199,18 @@ static bool submitSurface(Video *v, INT64 time) {
         .bufferFmt = map.mappedBufferFmt, .inputWidth = ring.width, .inputHeight = ring.height,
         .outputBitstream = v->output, .pictureStruct = NV_ENC_PIC_STRUCT_FRAME, .inputTimeStamp = time
     };
-    if (!ring.video.head || time - v->lastKey >= 10000000)
+    if (!v->lastKey || v->forceKey || time - v->lastKey >= 10000000)
         pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
     NV_ENC_LOCK_BITSTREAM lock = {.version = NV_ENC_LOCK_BITSTREAM_VER, .outputBitstream = v->output};
     bool ok = false;
     if (v->api.nvEncEncodePicture(v->session, &pic) == NV_ENC_SUCCESS &&
         v->api.nvEncLockBitstream(v->session, &lock) == NV_ENC_SUCCESS) {
         bool key = lock.pictureType == NV_ENC_PIC_TYPE_IDR;
-        if (key) v->lastKey = time;
+        if (key) {
+            v->lastKey = time;
+            v->forceKey = false;
+        }
+        v->lastFrame = time;
         ok = append(&ring.video, time, key, lock.bitstreamBufferPtr, lock.bitstreamSizeInBytes);
         v->api.nvEncUnlockBitstream(v->session, v->output);
     }

@@ -12,10 +12,11 @@ CAPTION "Replay Capture"
 FONT 10, "Segoe UI"
 BEGIN
  CONTROL "", 126, "Static", SS_OWNERDRAW, 13, 10, 23, 20
- LTEXT "Мгновенный повтор", 127, 42, 6, 166, 16, SS_CENTERIMAGE
+ CONTROL "Повтор", 137, "Button", BS_RADIOBUTTON | WS_GROUP | WS_TABSTOP, 42, 5, 65, 16
+ CONTROL "Запись", 138, "Button", BS_RADIOBUTTON | WS_TABSTOP, 108, 5, 96, 16
  CONTROL "", 123, "Static", SS_OWNERDRAW, 43, 26, 4, 3
  LTEXT "Запись выключена", 101, 51, 21, 166, 12, SS_CENTERIMAGE
- PUSHBUTTON "Включить", 118, 224, 10, 82, 20
+ PUSHBUTTON "Включить", 118, 213, 10, 93, 20, WS_GROUP
  CONTROL "", 121, "Static", SS_OWNERDRAW, 14, 39, 292, 1
  LTEXT "Источник", -1, 14, 46, 70, 11
  CONTROL "Только окно (с рамкой)", 120, "Button", SWITCH, 80, 44, 115, 14
@@ -23,6 +24,7 @@ BEGIN
  LTEXT "Клавиша сохранения", -1, 202, 46, 104, 11
  PUSHBUTTON "F8", 112, 202, 59, 104, 14
  LTEXT "Качество видео", 128, 14, 81, 110, 11
+ CONTROL "Звук уведомлений", 142, "Button", SWITCH, 202, 79, 104, 14
  CONTROL "Экономное", 130, "Button", BS_RADIOBUTTON | WS_GROUP | WS_TABSTOP, 14, 94, 58, 18
  CONTROL "Среднее", 131, "Button", BS_RADIOBUTTON | WS_TABSTOP, 73, 94, 58, 18
  CONTROL "Высокое", 132, "Button", BS_RADIOBUTTON | WS_TABSTOP, 132, 94, 58, 18

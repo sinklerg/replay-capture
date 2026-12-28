@@ -154,7 +154,7 @@ static const WCHAR *sampleDesktop(void) {
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
         // Keep the last still image seekable during menus and loading screens.
         INT64 time = current - excludedTime;
-        if (ring.video.tail && time - ring.video.tail->time >= 10000000 &&
+        if (video.lastFrame && (video.forceKey || time - video.lastFrame >= 10000000) &&
             !submitSurface(&video, time)) return L"Ошибка кодирования NVENC.";
         return NULL;
     }

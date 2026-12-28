@@ -2,6 +2,7 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include "vendor/rnnoise/rnnoise.h"
+#include "stream.h"
 
 #define CHECK(call) do { hr = (call); if (FAILED(hr)) goto done; } while (0)
 #define UINT_ATTR(t, key, value) CHECK(IMFMediaType_SetUINT32(t, &key, value))
@@ -99,19 +100,29 @@ static HRESULT mux(Clip *clip, WCHAR *path) {
         CHECK(IMFSinkWriter_SetInputMediaType(writer, ai, input, NULL));
     }
     CHECK(IMFSinkWriter_BeginWriting(writer));
+    while (clip->live && !clip->end &&
+           (!clip->video.head || clip->video.tail->time - clip->video.head->time < 1500000))
+        receiveBatch(clip);
+    if (!clip->video.head) { hr = HRESULT_FROM_WIN32(ERROR_NO_DATA); goto done; }
     INT64 origin = clip->video.head->time;
     INT64 offset = 0;
-    INT64 total = (clip->end - origin) * 48000 / 10000000;
     Packet *cursor[2] = {clip->sound[0].head, clip->sound[1].head};
     float voice[480];
-    if (clip->denoise && clip->sound[1].head) {
+    if (clip->denoise && clip->audioEnabled[1]) {
         filter.net = rnnoise_create(NULL);
         if (!filter.net) { hr = E_OUTOFMEMORY; goto done; }
-        filterMic(&filter, clip->sound[1], &cursor[1], origin, 0, total, voice);
+        filterMic(&filter, clip->sound[1], &cursor[1], origin, 0, 480, voice);
     }
     for (Packet *p = clip->video.head; p;) {
+        // Keep enough lookahead for WASAPI polling and the 10 ms RNNoise delay.
+        while (clip->live && !clip->end && (p == clip->video.tail ||
+               clip->video.tail->time - p->next->time < 1500000)) {
+            receiveBatch(clip);
+            for (int i = 0; i < 2; ++i) cursor[i] = clip->sound[i].head;
+        }
         Packet *next = p == clip->video.tail ? NULL : p->next;
-        INT64 end = next ? next->time : clip->end;
+        INT64 end = next ? next->time : max(clip->end, p->time + 1);
+        INT64 total = clip->end ? (max(clip->end,clip->video.tail->time+1) - origin) * 48000 / 10000000 : INT64_MAX;
         CHECK(writeSample(writer, vi, p->data, p->size, p->time - origin, end - p->time, p->key));
         INT64 frames = (end - origin) * 48000 / 10000000;
         while (audio && offset < frames) {
@@ -131,6 +142,11 @@ static HRESULT mux(Clip *clip, WCHAR *path) {
             INT64 time = offset * 10000000 / 48000;
             offset += count;
             CHECK(writeSample(writer, ai, samples, count * 4, time, offset * 10000000 / 48000 - time, true));
+        }
+        if (clip->live) {
+            pop(&clip->video);
+            for (int i = 0; i < 2; ++i)
+                while (clip->sound[i].head != cursor[i]) pop(&clip->sound[i]);
         }
         p = next;
     }
@@ -153,8 +169,9 @@ static HRESULT exportClip(Clip *clip) {
     if (SUCCEEDED(hr)) {
         hr = mux(clip, tmp);
         MFShutdown();
-        if (SUCCEEDED(hr) && !MoveFileW(tmp, clip->path)) hr = HRESULT_FROM_WIN32(GetLastError());
-        if (FAILED(hr)) DeleteFileW(tmp);
+        if (SUCCEEDED(hr)) {
+            if (!MoveFileW(tmp, clip->path)) hr = HRESULT_FROM_WIN32(GetLastError());
+        } else if (!clip->live || hr == HRESULT_FROM_WIN32(ERROR_NO_DATA)) DeleteFileW(tmp);
     }
     CoUninitialize();
     return hr;
