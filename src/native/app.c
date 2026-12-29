@@ -17,6 +17,8 @@
 static HWND window;
 static NOTIFYICONDATAW tray;
 static bool running, saving, exiting, assigningKey, windowCapture;
+static Tuning custom[2];
+static bool advanced[2];
 #include "ui.h"
 static UINT trayRestart;
 static WCHAR folder[MAX_PATH];
@@ -99,10 +101,13 @@ static void loadVolume(int id) {
     displayVolume(id, false);
 }
 
+#include "advanced.h"
+
 static UINT bufferEstimate(void) {
+    Tuning t = currentTuning();
     UINT audio = IsDlgButtonChecked(window, 108) + IsDlgButtonChecked(window, 110);
-    UINT bytes = bitrates[selected(105)] * 125000 + audio * 192000;
-    return (UINT)(((UINT64)bytes * (lengths[selected(106)] + 1) + 1048575) >> 20);
+    UINT bytes = t.mbps * 125000 + audio * 192000;
+    return (UINT)(((UINT64)bytes * (lengths[selected(106)] + (t.keyMs+999)/1000) + 1048575) >> 20);
 }
 
 static void fitBuffer(void) {
@@ -194,6 +199,7 @@ static void refreshSources(void) {
 }
 
 static void loadSettings(void) {
+    loadTuning();
     CheckDlgButton(window, 142, setting(142, 1) != 0);
     refreshSources();
     CheckDlgButton(window, 120, windowCapture && setting(120, 0) == 1);
@@ -262,7 +268,18 @@ static void controls(void) {
         EnableWindow(GetDlgItem(window, 106), FALSE);
         EnableWindow(GetDlgItem(window, 107), FALSE);
     }
-    for (int id = 130; id <= 134; id++) EnableWindow(GetDlgItem(window, id), !running);
+    bool tuned = advanced[ring.live];
+    CheckDlgButton(window,143,tuned);
+    EnableWindow(GetDlgItem(window,143),!running);
+    EnableWindow(GetDlgItem(window,144),!running && tuned);
+    ShowWindow(GetDlgItem(window,144),tuned ? SW_SHOWNA : SW_HIDE);
+    CheckRadioButton(window,130,134,tuned ? 134 : 130+profile);
+    for (int id=103; id<=105; ++id) {
+        EnableWindow(GetDlgItem(window,id),!running && !tuned);
+        InvalidateRect(GetDlgItem(window,id),NULL,FALSE);
+    }
+    SetDlgItemTextW(window,145,tuned && custom[ring.live].mode == RATE_QP ? L"Качество" : L"Мбит/с");
+    for (int id = 130; id <= 134; id++) EnableWindow(GetDlgItem(window, id), !running && !tuned);
     EnableWindow(GetDlgItem(window, 120), !running);
     SetWindowPos(GetDlgItem(window, 120), NULL, 0, 0, 0, 0,
         SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE |
@@ -280,7 +297,9 @@ static void controls(void) {
             ? L"Windows может показывать рамку вокруг окна."
             : L"Видимая область игры. При смене окна — пауза.";
         if (ring.live) note = L"Запись на диск до остановки или заполнения диска.";
-        else if (bufferEstimate() > (UINT)limits[selected(107)])
+        if (tuned && custom[ring.live].mode == RATE_QP)
+            note = L"CQP без лимита битрейта. Размер зависит от сцены.";
+        else if (!ring.live && bufferEstimate() > (UINT)limits[selected(107)])
             note = L"Мало ОЗУ для полной длины. Увеличьте лимит.";
         SetDlgItemTextW(window, 119, note);
     }
@@ -344,8 +363,9 @@ static void start(void) {
         return;
     }
     ring.denoise = IsDlgButtonChecked(window, 125) == BST_CHECKED;
-    ring.fps = rates[selected(104)];
-    ring.bitrate = bitrates[selected(105)] * 1000000;
+    ring.tune = currentTuning();
+    ring.fps = ring.tune.fps;
+    ring.bitrate = ring.tune.mbps * 1000000;
     history = lengths[selected(106)] * 10000000LL;
     limitBytes = (size_t)limits[selected(107)] << 20;
     const WCHAR *error = L"Требуется видеокарта NVIDIA с драйвером и поддержкой NVENC.";
@@ -362,7 +382,8 @@ static void start(void) {
         if (target && GetForegroundWindow() != target) pausedAt = now();
     }
     error = L"NVENC недоступен. Проверьте драйвер NVIDIA и размер окна.";
-    if (!openEncoder(&video, heights[selected(103)])) goto failed;
+    if (advanced[ring.live]) error = L"NVENC отклонил параметры. Попробуйте H.264, P5 и один проход.";
+    if (!openEncoder(&video, ring.tune.height)) goto failed;
     for (int i = 0; i < 2; i++) {
         bool enabled = IsDlgButtonChecked(window, 108 + i*2) != 0;
         ring.audioEnabled[i] = enabled;
@@ -655,11 +676,23 @@ static INT_PTR CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         if (w == 1) hotkeyPressed();
         return TRUE;
     case WM_TRAY:
+        if (!IsWindowEnabled(hwnd)) return TRUE;
         if (l == WM_LBUTTONUP) showWindow();
         if (l == WM_RBUTTONUP) trayMenu();
         return TRUE;
     case WM_COMMAND:
         if (exiting) return TRUE;
+        if (!running && HIWORD(w)==BN_CLICKED && (LOWORD(w)==143 || LOWORD(w)==144)) {
+            bool enable = IsDlgButtonChecked(hwnd,143) != 0;
+            if (!enable || DialogBoxParamW(GetModuleHandleW(NULL),MAKEINTRESOURCE(300),hwnd,advancedProc,0)==IDOK) {
+                advanced[ring.live] = enable;
+                DWORD state = enable;
+                RegSetKeyValueW(HKEY_CURRENT_USER,SETTINGS,ring.live ? L"Option151" : L"Option150",
+                                REG_DWORD,&state,sizeof(state));
+            }
+            controls();
+            return TRUE;
+        }
         if (HIWORD(w) == BN_CLICKED && (LOWORD(w) == 137 || LOWORD(w) == 138)) {
             if (!running && !saving) {
                 ring.live = LOWORD(w) == 138;
@@ -683,7 +716,7 @@ static INT_PTR CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
             (LOWORD(w) == 108 || LOWORD(w) == 110 || LOWORD(w) == 113 || LOWORD(w) == 120 || LOWORD(w) == 125))) {
             if (LOWORD(w) == 113) setAutostart();
             if (LOWORD(w) >= 103 && LOWORD(w) <= 105) chooseQuality(4);
-            if (LOWORD(w) == 106 && profile != 4) fitBuffer();
+            if (LOWORD(w) == 106 && profile != 4 && !advanced[ring.live]) fitBuffer();
             if (!running) controls();
             saveSettings();
         }

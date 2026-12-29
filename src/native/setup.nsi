@@ -43,7 +43,7 @@ Section
  CreateShortcut "$SMPROGRAMS\Replay Capture.lnk" "$INSTDIR\ReplayCapture.exe"
  CreateShortcut "$DESKTOP\Replay Capture.lnk" "$INSTDIR\ReplayCapture.exe"
  WriteRegStr HKCU "${KEY}" "DisplayName" "Replay Capture"
- WriteRegStr HKCU "${KEY}" "DisplayVersion" "1.1.0"
+ WriteRegStr HKCU "${KEY}" "DisplayVersion" "1.2.0"
  WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\ReplayCapture.exe"
  WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
  IfSilent +2

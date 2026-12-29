@@ -14,8 +14,20 @@ typedef struct {
     size_t bytes;
 } Queue;
 
+enum { RATE_VBR, RATE_CBR, RATE_QP };
+typedef struct {
+    UINT codec, preset, mode, passes, height, fps, mbps, peak, qp, keyMs, aq, profile;
+    UINT aac, mono, highPass, gateDb, ratio, ceilingDb, duckDb;
+    int micMs;
+} Tuning;
+
+static Tuning defaults(void) {
+    return (Tuning){.preset=5, .fps=60, .mbps=50, .peak=75, .qp=20, .keyMs=1000, .aq=7, .aac=160};
+}
+
 typedef struct {
     Queue video, sound[2];
+    Tuning tune;
     UINT width, height, fps, bitrate;
     bool audioEnabled[2];
     bool denoise, live;
@@ -85,7 +97,7 @@ static size_t used(void) {
 static void trim(INT64 end) {
     if (ring.live) return;
     Queue *video = &ring.video;
-    while (video->head && (video->head->time < end - history - 10000000 ||
+    while (video->head && (video->head->time < end - history - ring.tune.keyMs * 10000LL ||
            used() > limitBytes || !video->head->key)) {
         pop(video);
     }

@@ -8,6 +8,45 @@ static DWORD WINAPI testWriter(void *arg) {
     return (DWORD)exportClip((Clip*)arg);
 }
 
+static int testAudioProcessing(void) {
+    Tuning t = defaults();
+    VERIFY(validTuning(&t));
+    t.peak = 32;
+    VERIFY(!validTuning(&t));
+    t = defaults();
+    int input[2] = {1200000, -1200000}, voice[2] = {0}, silent[2] = {0};
+    short result[2];
+    t.mono = 1;
+    Dynamics d = dynamics(&t);
+    renderAudio(&d,&t,input,silent,result,1);
+    VERIFY(result[0] == 0);
+    t.mono = 0;
+    t.highPass = 120;
+    d = dynamics(&t);
+    for (int i=0; i<2000; ++i) renderAudio(&d,&t,silent,input,result,1);
+    VERIFY(abs(result[0]) < 2);
+    t.highPass = 0;
+    t.gateDb = 40;
+    d = dynamics(&t);
+    voice[0] = 5000;
+    renderAudio(&d,&t,silent,voice,result,1);
+    VERIFY(result[0] == 0);
+    t.gateDb = 0;
+    t.duckDb = 6;
+    t.ratio = 4;
+    d = dynamics(&t);
+    voice[0] = 2400000;
+    for (int i=0; i<4000; ++i) renderAudio(&d,&t,input,voice,result,1);
+    VERIFY(result[1] < -5900 && result[1] > -6100);
+    VERIFY(result[0] > 12000 && result[0] < 13000);
+    t.ceilingDb = 3;
+    d = dynamics(&t);
+    renderAudio(&d,&t,input,voice,result,1);
+    VERIFY(result[0] > 23000 && result[0] <= 23200);
+    printf("Audio processing OK\n");
+    return 0;
+}
+
 static int testContinuous(WCHAR *folderPath, INT64 base) {
     Clip source = ring;
     ring.video = ring.sound[0] = ring.sound[1] = (Queue){0};
@@ -53,13 +92,14 @@ static int testContinuous(WCHAR *folderPath, INT64 base) {
     closeStream();
     ring = source;
     discardSaved(base + 10000000);
-    VERIFY(ring.video.head && ring.video.head->key && ring.video.head->time == base + 10000000);
+    VERIFY(ring.video.head && ring.video.head->key && ring.video.head->time >= base + 10000000);
     VERIFY(ring.sound[1].head && ring.sound[1].head->time == base + 10000000);
     return 0;
 }
 
 int wmain(int argc, WCHAR **argv) {
-    VERIFY(argc == 2);
+    VERIFY(argc == 2 || argc == 3);
+    VERIFY(!testAudioProcessing());
     // Export must preserve the separate levels before and after a live adjustment.
     Queue track = {0};
     short sound[] = {1000, -1000, 1000, -1000};
@@ -78,6 +118,32 @@ int wmain(int argc, WCHAR **argv) {
     history = 150000000;
     limitBytes = 256 << 20;
     ring.fps = 60;
+    ring.tune = defaults();
+    if (argc == 3) {
+        Tuning *t = &ring.tune;
+        if (!wcscmp(argv[2], L"hevc")) {
+            t->codec = 1;
+            t->mode = RATE_QP;
+            t->qp = 25;
+            t->preset = 3;
+            t->mono = 1;
+            t->aac = 96;
+            t->micMs = -120;
+        } else {
+            t->mode = RATE_CBR;
+            t->passes = 1;
+            t->preset = 6;
+            t->profile = 2;
+            t->aac = 192;
+            t->micMs = 100;
+        }
+        t->keyMs = 2000;
+        t->highPass = 120;
+        t->gateDb = 50;
+        t->ratio = 3;
+        t->duckDb = 6;
+        t->ceilingDb = 1;
+    }
     ring.bitrate = 50000000;
     capture.Rect = (RECT){0,0,2560,1440};
     VERIFY(openDevice(&video));

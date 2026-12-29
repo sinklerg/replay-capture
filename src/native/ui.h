@@ -64,7 +64,7 @@ static void drawListItem(DRAWITEMSTRUCT *item) {
 }
 
 static bool isList(int id) {
-    return id >= 102 && id <= 107;
+    return (id >= 102 && id <= 107) || (id >= 310 && id <= 325);
 }
 
 static void drawSlider(NMCUSTOMDRAW *item) {
@@ -136,6 +136,18 @@ static void drawControl(HWND control, HDC dc) {
         SelectObject(dc, keyWidth.cx <= r.right - r.left ? strong : hintFont);
         label(dc, r, text, assigningKey ? ACCENT : color, DT_END_ELLIPSIS);
     } else if (isList(id)) {
+        if (advanced[ring.live] && id>=103 && id<=105) {
+            const Tuning *t = &custom[ring.live];
+            if (id==103) {
+                if (t->height) StrFormat(text,L"%up",t->height);
+                else wcscpy_s(text,ARRAYSIZE(text),L"Исходное");
+            } else if (id==104) StrFormat(text,L"%u",t->fps);
+            else if (t->mode == RATE_QP) StrFormat(text,L"QP %u",t->qp);
+            else StrFormat(text,L"%u",t->mbps);
+            box(dc,r,PANEL,PANEL,px(3));
+            label(dc,r,text,INK,DT_CENTER);
+            return;
+        }
         box(dc, r, active ? surface : RGB(29,29,29), active ? edge : PANEL, px(3));
         int x = r.right - px(14);
         HPEN pen = CreatePen(PS_SOLID, px(1), active ? LABEL : MUTED);
@@ -148,6 +160,21 @@ static void drawControl(HWND control, HDC dc) {
         r.left += px(10);
         r.right -= px(23);
         label(dc, r, text, color, DT_END_ELLIPSIS);
+    } else if (id == 143) {
+        checked = SendMessageW(control, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        RECT square = {0,middle-px(8),px(16),middle+px(8)};
+        box(dc,square,checked ? ACCENT : PANEL,checked || focus ? ACCENT : MUTED,px(3));
+        if (checked) {
+            HPEN pen = CreatePen(PS_SOLID,px(2),BG);
+            HGDIOBJ old = SelectObject(dc,pen);
+            MoveToEx(dc,px(3),middle,NULL);
+            LineTo(dc,px(7),middle+px(4));
+            LineTo(dc,px(13),middle-px(4));
+            SelectObject(dc,old);
+            DeleteObject(pen);
+        }
+        r.left = px(23);
+        label(dc,r,text,focus ? ACCENT : color,DT_END_ELLIPSIS);
     } else if (id == 108 || id == 110 || id == 113 || id == 120 || id == 125 || id == 142) {
         checked = SendMessageW(control, BM_GETCHECK, 0, 0) == BST_CHECKED;
         COLORREF fill = checked ? (active ? ACCENT : RGB(86,120,34)) : (hover ? MUTED : RGB(82,82,82));
@@ -168,7 +195,7 @@ static void drawControl(HWND control, HDC dc) {
         label(dc, r, text, stroke, DT_PATH_ELLIPSIS);
     } else {
         bool pressed = (SendMessageW(control, BM_GETSTATE, 0, 0) & BST_PUSHED) != 0;
-        if (active && ((id == 118 && !running) || (id == 117 && !ring.live))) {
+        if (active && (id == IDOK || (id == 118 && !running) || (id == 117 && !ring.live))) {
             surface = pressed ? RGB(97,151,0) : hover ? RGB(146,211,24) : ACCENT;
             edge = focus ? INK : surface;
             color = BG;
@@ -229,6 +256,13 @@ static UINT systemDpi(void) {
     return value ? value : 96;
 }
 
+static void styleList(HWND child) {
+    SendMessageW(child, CB_SETITEMHEIGHT, (WPARAM)-1, px(27));
+    SendMessageW(child, CB_SETITEMHEIGHT, 0, px(28));
+    SendMessageW(child, CB_SETDROPPEDWIDTH, px(144), 0);
+    SetWindowSubclass(child, controlProc, 1, 0);
+}
+
 static void initAppearance(void) {
     BOOL dark = TRUE;
     if (FAILED(DwmSetWindowAttribute(window, 20, &dark, sizeof(dark))))
@@ -244,9 +278,8 @@ static void initAppearance(void) {
     style.lfHeight = -px(12);
     style.lfWeight = FW_NORMAL;
     hintFont = CreateFontIndirectW(&style);
-    SendDlgItemMessageW(window, 128, WM_SETFONT, (WPARAM)strong, FALSE);
     SendDlgItemMessageW(window, 119, WM_SETFONT, (WPARAM)hintFont, FALSE);
-    for (int id = 102; id <= 142; ++id) {
+    for (int id = 102; id <= 144; ++id) {
         HWND child = GetDlgItem(window, id);
         if (!child || id == 119 || id == 135 || id == 136 || (id > 120 && id != 125 && id < 130)) continue;
         if (id == 109 || id == 111) {
@@ -254,12 +287,8 @@ static void initAppearance(void) {
             SendMessageW(child, TBM_SETPAGESIZE, 0, 10);
             continue;
         }
-        if (isList(id)) {
-            SendMessageW(child, CB_SETITEMHEIGHT, (WPARAM)-1, px(27));
-            SendMessageW(child, CB_SETITEMHEIGHT, 0, px(28));
-            SendMessageW(child, CB_SETDROPPEDWIDTH, px(114), 0);
-        }
-        SetWindowSubclass(child, controlProc, 1, 0);
+        if (isList(id)) styleList(child);
+        else SetWindowSubclass(child, controlProc, 1, 0);
     }
 }
 

@@ -122,26 +122,44 @@ static bool openEncoder(Video *v, UINT maxHeight) {
     NV_ENC_PRESET_CONFIG preset = {
         .version = NV_ENC_PRESET_CONFIG_VER, .presetCfg.version = NV_ENC_CONFIG_VER
     };
-    REQUIRE_NV(v->api.nvEncGetEncodePresetConfigEx(v->session, NV_ENC_CODEC_H264_GUID,
-        NV_ENC_PRESET_P5_GUID, NV_ENC_TUNING_INFO_HIGH_QUALITY, &preset));
+    const Tuning *t = &ring.tune;
+    const GUID *presets[] = {&NV_ENC_PRESET_P1_GUID, &NV_ENC_PRESET_P2_GUID, &NV_ENC_PRESET_P3_GUID,
+        &NV_ENC_PRESET_P4_GUID, &NV_ENC_PRESET_P5_GUID, &NV_ENC_PRESET_P6_GUID, &NV_ENC_PRESET_P7_GUID};
+    GUID encoder = t->codec ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
+    GUID speed = *presets[t->preset-1];
+    REQUIRE_NV(v->api.nvEncGetEncodePresetConfigEx(v->session, encoder,
+        speed, NV_ENC_TUNING_INFO_HIGH_QUALITY, &preset));
     NV_ENC_CONFIG *cfg = &preset.presetCfg;
-    cfg->gopLength = ring.fps;
+    cfg->gopLength = (ring.fps * t->keyMs + 999)/1000;
     cfg->frameIntervalP = 1;
-    cfg->rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
+    cfg->rcParams.rateControlMode = t->mode == RATE_QP ? NV_ENC_PARAMS_RC_CONSTQP :
+                                    t->mode == RATE_CBR ? NV_ENC_PARAMS_RC_CBR : NV_ENC_PARAMS_RC_VBR;
     cfg->rcParams.averageBitRate = ring.bitrate;
-    cfg->rcParams.maxBitRate = ring.bitrate * 3 / 2;
+    cfg->rcParams.maxBitRate = t->mode == RATE_VBR ? t->peak * 1000000 : ring.bitrate;
+    if (t->mode == RATE_QP) {
+        cfg->rcParams.averageBitRate = cfg->rcParams.maxBitRate = 0;
+        cfg->rcParams.constQP = (NV_ENC_QP){t->qp, t->qp, t->qp};
+    }
     cfg->rcParams.enableLookahead = 0;
     cfg->rcParams.lookaheadDepth = 0;
-    cfg->rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
-    cfg->rcParams.enableAQ = 1;
-    cfg->rcParams.aqStrength = 7;
-    cfg->encodeCodecConfig.h264Config.useBFramesAsRef = NV_ENC_BFRAME_REF_MODE_DISABLED;
+    cfg->rcParams.multiPass = t->mode == RATE_QP ? NV_ENC_MULTI_PASS_DISABLED : (NV_ENC_MULTI_PASS)t->passes;
+    cfg->rcParams.enableAQ = t->aq && t->mode != RATE_QP;
+    cfg->rcParams.aqStrength = cfg->rcParams.enableAQ ? t->aq : 0;
     cfg->rcParams.zeroReorderDelay = 1;
-    cfg->encodeCodecConfig.h264Config.idrPeriod = ring.fps;
-    cfg->encodeCodecConfig.h264Config.repeatSPSPPS = 1;
+    if (t->codec) {
+        cfg->profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+        cfg->encodeCodecConfig.hevcConfig.useBFramesAsRef = NV_ENC_BFRAME_REF_MODE_DISABLED;
+        cfg->encodeCodecConfig.hevcConfig.idrPeriod = cfg->gopLength;
+        cfg->encodeCodecConfig.hevcConfig.repeatSPSPPS = 1;
+    } else {
+        if (t->profile) cfg->profileGUID = t->profile == 1 ? NV_ENC_H264_PROFILE_MAIN_GUID : NV_ENC_H264_PROFILE_HIGH_GUID;
+        cfg->encodeCodecConfig.h264Config.useBFramesAsRef = NV_ENC_BFRAME_REF_MODE_DISABLED;
+        cfg->encodeCodecConfig.h264Config.idrPeriod = cfg->gopLength;
+        cfg->encodeCodecConfig.h264Config.repeatSPSPPS = 1;
+    }
     NV_ENC_INITIALIZE_PARAMS init = {
-        .version = NV_ENC_INITIALIZE_PARAMS_VER, .encodeGUID = NV_ENC_CODEC_H264_GUID,
-        .presetGUID = NV_ENC_PRESET_P5_GUID, .tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY,
+        .version = NV_ENC_INITIALIZE_PARAMS_VER, .encodeGUID = encoder,
+        .presetGUID = speed, .tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY,
         .encodeWidth = ring.width, .encodeHeight = ring.height, .darWidth = ring.width,
         .darHeight = ring.height, .frameRateNum = ring.fps, .frameRateDen = 1,
         .enablePTD = 1, .encodeConfig = cfg
@@ -199,7 +217,7 @@ static bool submitSurface(Video *v, INT64 time) {
         .bufferFmt = map.mappedBufferFmt, .inputWidth = ring.width, .inputHeight = ring.height,
         .outputBitstream = v->output, .pictureStruct = NV_ENC_PIC_STRUCT_FRAME, .inputTimeStamp = time
     };
-    if (!v->lastKey || v->forceKey || time - v->lastKey >= 10000000)
+    if (!v->lastKey || v->forceKey || time - v->lastKey >= ring.tune.keyMs * 10000LL)
         pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
     NV_ENC_LOCK_BITSTREAM lock = {.version = NV_ENC_LOCK_BITSTREAM_VER, .outputBitstream = v->output};
     bool ok = false;
