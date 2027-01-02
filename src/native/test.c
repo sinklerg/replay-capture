@@ -47,6 +47,112 @@ static int testAudioProcessing(void) {
     return 0;
 }
 
+static int testGameFolders(const WCHAR *root) {
+    WCHAR name[GAME_NAME_CAP];
+    gameFromPath(name, L"D:\\SteamApps\\Common\\Моя игра\\bin\\client.exe", false);
+    VERIFY(!wcscmp(name, L"Моя игра"));
+    gameFromPath(name, L"C:\\Games\\SquadGame-Win64-Shipping.exe", true);
+    VERIFY(!wcscmp(name, L"Squad"));
+    gameFromPath(name, L"C:\\Windows\\explorer.exe", false);
+    VERIFY(!name[0]);
+    gameFromPath(name, L"C:\\Games\\Game A\\game.exe", false);
+    VERIFY(!wcscmp(name, L"Game A"));
+    wcscpy_s(name, GAME_NAME_CAP, L"Имя:/\\*?. ");
+    cleanGameName(name, GAME_NAME_CAP-1);
+    VERIFY(!wcscmp(name,L"Имя_____"));
+    wcscpy_s(name, GAME_NAME_CAP, L"CON.txt");
+    cleanGameName(name, GAME_NAME_CAP-1);
+    VERIFY(!wcscmp(name, L"_CON.txt"));
+
+    Packet frame = {.time = 10};
+    Clip clip = {0};
+    clip.video.head = &frame;
+    games = (GameTracker){.recent = L"Squad", .seen = 12};
+    assignGame(&clip);
+    VERIFY(!wcscmp(clip.game, L"Squad"));
+    frame.time = 13;
+    assignGame(&clip);
+    VERIFY(!wcscmp(clip.game, DESKTOP_NAME));
+    games.pinned = true;
+    assignGame(&clip);
+    VERIFY(!wcscmp(clip.game, L"Squad"));
+    games = (GameTracker){0};
+
+    WCHAR tmp[MAX_PATH];
+    VERIFY(GetTempFileNameW(root, L"rc", 0, tmp));
+    swprintf_s(clip.path, MAX_PATH, L"%s\\collision-%u.mp4", root, GetCurrentProcessId());
+    Clip duplicate = clip;
+    VERIFY(SUCCEEDED(finishClip(&clip, tmp)));
+    VERIFY(GetTempFileNameW(root, L"rc", 0, tmp));
+    VERIFY(SUCCEEDED(finishClip(&duplicate, tmp)));
+    VERIFY(wcsstr(duplicate.path, L"-2.mp4"));
+    VERIFY(DeleteFileW(duplicate.path));
+    // A file blocking the game directory must not cost us a finished recording.
+    WCHAR blocker[MAX_PATH];
+    VERIFY(GetTempFileNameW(root, L"rc", 0, blocker));
+    wcscpy_s(duplicate.game, GAME_NAME_CAP, PathFindFileNameW(blocker));
+    swprintf_s(duplicate.path, MAX_PATH, L"%s\\fallback-%u.mp4", root, GetCurrentProcessId());
+    VERIFY(SUCCEEDED(finishClip(&duplicate, clip.path)));
+    VERIFY(!duplicate.game[0] && DeleteFileW(duplicate.path) && DeleteFileW(blocker));
+    printf("Game folders OK\n");
+    return 0;
+}
+
+static int testDisk(const WCHAR *root, INT64 base) {
+    Clip source = ring;
+    ring.video = ring.sound[0] = ring.sound[1] = (Queue){0};
+    VERIFY(!openCache(source.path)); // a regular file cannot hold the cache
+    VERIFY(!cache.folder[0]);
+    VERIFY(openCache(root));
+    Packet *mic = source.sound[1].head;
+    int count = 0;
+    for (Packet *p = source.video.head; p; p = p->next) {
+        VERIFY(append(&ring.video, p->time, p->key, p->data, p->size));
+        VERIFY(ring.video.tail->block);
+        while (mic && mic->time < p->time + 166667) {
+            VERIFY(append(&ring.sound[1], mic->time, false, mic->data, mic->size));
+            VERIFY(ring.sound[1].tail->block);
+            mic = mic->next;
+        }
+        if (++count % 12 == 0) Sleep(12);
+    }
+    VERIFY(!mic && sealBlock());
+    Clip snapshot = ring;
+    retain(snapshot.video);
+    retain(snapshot.sound[1]);
+    swprintf_s(snapshot.path, MAX_PATH, L"%s\\ssd-%u.mp4", root, GetCurrentProcessId());
+    HANDLE worker = CreateThread(NULL, 0, testWriter, &snapshot, 0, NULL);
+    VERIFY(worker);
+    // The writer must keep its files alive through rollover and a full stop.
+    VERIFY(append(&ring.video, base+30000000, true, source.video.head->data, source.video.head->size));
+    VERIFY(append(&ring.sound[0], base+30000000, false, NULL, 1920));
+    trim(base+history+ring.tune.keyMs*10000LL+30000000);
+    VERIFY(ring.video.head == ring.video.tail && ring.video.head->time == base+30000000);
+    clearClip(&ring);
+    closeCache();
+    VERIFY(WaitForSingleObject(worker, 30000) == WAIT_OBJECT_0);
+    DWORD status;
+    VERIFY(GetExitCodeThread(worker, &status));
+    CloseHandle(worker);
+    VERIFY(SUCCEEDED((HRESULT)status));
+    PacketReader reader = {0};
+    Queue from[] = {source.video, source.sound[1]}, to[] = {snapshot.video, snapshot.sound[1]};
+    for (int i = 0; i < 2; ++i) {
+        Packet *s = from[i].head, *d = to[i].head;
+        for (; s && d; s = s->next, d = d == to[i].tail ? NULL : d->next) {
+            VERIFY(s->size == d->size && s->time == d->time && s->key == d->key);
+            const BYTE *data = packetData(&reader, d);
+            VERIFY(data && !memcmp(data, s->data, s->size));
+        }
+        VERIFY(!s && !d);
+    }
+    free(reader.data);
+    clearClip(&snapshot);
+    ring = source;
+    printf("SSD rollover, export during stop, video and PCM byte comparison OK\n");
+    return 0;
+}
+
 static int testContinuous(WCHAR *folderPath, INT64 base) {
     Clip source = ring;
     ring.video = ring.sound[0] = ring.sound[1] = (Queue){0};
@@ -80,6 +186,7 @@ static int testContinuous(WCHAR *folderPath, INT64 base) {
             }
         }
     }
+    gameFromPath(ring.game, L"C:\\Games\\cs2.exe", false);
     VERIFY(sendBatch(base + 60000000));
     VERIFY(WaitForSingleObject(worker, 30000) == WAIT_OBJECT_0);
     DWORD status;
@@ -87,6 +194,8 @@ static int testContinuous(WCHAR *folderPath, INT64 base) {
     CloseHandle(worker);
     printf("Continuous 360 frames with AAC: %08X\n", status);
     VERIFY(SUCCEEDED((HRESULT)status));
+    VERIFY(wcsstr(file.path, L"\\Counter-Strike 2\\continuous-"));
+    VERIFY(GetFileAttributesW(file.path) != INVALID_FILE_ATTRIBUTES);
     VERIFY(!file.video.head && !stream.pending.video.head);
     clearClip(&file);
     closeStream();
@@ -99,6 +208,7 @@ static int testContinuous(WCHAR *folderPath, INT64 base) {
 
 int wmain(int argc, WCHAR **argv) {
     VERIFY(argc == 2 || argc == 3);
+    VERIFY(!testGameFolders(argv[1]));
     VERIFY(!testAudioProcessing());
     // Export must preserve the separate levels before and after a live adjustment.
     Queue track = {0};
@@ -109,7 +219,7 @@ int wmain(int argc, WCHAR **argv) {
     track.tail->volume = 150;
     Packet *head = track.head;
     int sum[8] = {0};
-    mix(track, &head, 0, 0, 4, sum);
+    mix(track, &head, 0, 0, 4, sum, NULL);
     VERIFY(sum[0] == 37000 && sum[3] == -37000 && sum[4] == 150000 && sum[7] == -150000);
     while (track.head) pop(&track);
     LARGE_INTEGER hz;
@@ -190,10 +300,14 @@ int wmain(int argc, WCHAR **argv) {
     printf("Noise change: %.2f dB\n", 10*log10(filtered/noise));
     VERIFY(filtered < noise/10);
     swprintf_s(ring.path, MAX_PATH, L"%s\\test-%u.mp4", argv[1], GetCurrentProcessId());
+    gameFromPath(ring.game, L"C:\\Games\\SquadGame.exe", true);
     INT64 begin = now();
     HRESULT result = exportClip(&ring);
     printf("Export test-%u.mp4: %08X, %.3f s\n", GetCurrentProcessId(), (UINT)result, (now()-begin)/1e7);
     VERIFY(SUCCEEDED(result));
+    VERIFY(wcsstr(ring.path, L"\\Squad\\test-"));
+    VERIFY(GetFileAttributesW(ring.path) != INVALID_FILE_ATTRIBUTES);
+    VERIFY(testDisk(argv[1], base) == 0);
     VERIFY(testContinuous(argv[1], base) == 0);
     clearClip(&ring);
     VERIFY(!used());

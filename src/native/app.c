@@ -4,6 +4,7 @@
 #include <shlobj.h>
 #include <commctrl.h>
 #include "ring.h"
+#include "games.h"
 #include "audio.h"
 #include "video.h"
 #include "export.h"
@@ -22,6 +23,8 @@ static bool advanced[2];
 #include "ui.h"
 static UINT trayRestart;
 static WCHAR folder[MAX_PATH];
+static WCHAR cacheFolder[MAX_PATH];
+static bool useSSD;
 static Clip job, queued;
 static UINT profile;
 static ULONGLONG lastPress;
@@ -130,6 +133,10 @@ static void chooseQuality(UINT quality) {
 }
 
 static void saveSettings(void) {
+    DWORD disk = useSSD;
+    RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS, L"Option147", REG_DWORD, &disk, sizeof(disk));
+    RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS, L"CacheFolder", REG_SZ, cacheFolder,
+                    (DWORD)(wcslen(cacheFolder)+1)*sizeof(WCHAR));
     DWORD sound = IsDlgButtonChecked(window, 142);
     RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS, L"Option142", REG_DWORD, &sound, sizeof(sound));
     DWORD noise = IsDlgButtonChecked(window, 125);
@@ -228,9 +235,19 @@ static void loadSettings(void) {
         wcscat_s(folder, MAX_PATH, L"\\Replay Capture");
     }
     SetDlgItemTextW(window, 116, folder);
+    useSSD = setting(147, 0) == 1;
+    size = sizeof(cacheFolder);
+    if (RegGetValueW(HKEY_CURRENT_USER, SETTINGS, L"CacheFolder", RRF_RT_REG_SZ, NULL, cacheFolder, &size) ||
+        !cacheFolder[0] || wcslen(cacheFolder) > MAX_PATH-64) {
+        WCHAR local[MAX_PATH];
+        if (FAILED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, local)) || wcslen(local) > MAX_PATH-90)
+            wcscpy_s(cacheFolder, MAX_PATH, folder);
+        else StrFormat(cacheFolder, L"%s\\ReplayCapture\\Cache", local);
+    }
+    SetDlgItemTextW(window, 148, cacheFolder);
 }
 
-static void browse(void) {
+static void browse(bool forCache) {
     IFileOpenDialog *dialog;
     if (FAILED(CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
         &IID_IFileOpenDialog, (void**)&dialog))) return;
@@ -240,8 +257,8 @@ static void browse(void) {
         WCHAR *path;
         if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path))) {
             if (wcslen(path) < MAX_PATH - 64) {
-                wcscpy_s(folder, MAX_PATH, path);
-                SetDlgItemTextW(window, 116, folder);
+                wcscpy_s(forCache ? cacheFolder : folder, MAX_PATH, path);
+                SetDlgItemTextW(window, forCache ? 148 : 116, path);
                 saveSettings();
             } else notify(L"Выберите более короткий путь.", true);
             CoTaskMemFree(path);
@@ -257,6 +274,26 @@ static void audioControls(void) {
     EnableWindow(GetDlgItem(window, 125), !running && IsDlgButtonChecked(window, 110));
 }
 
+static void storageControls(void) {
+    bool disk = useSSD && !ring.live;
+    CheckRadioButton(window, 146, 147, useSSD ? 147 : 146);
+    EnableWindow(GetDlgItem(window, 146), !running && !ring.live);
+    EnableWindow(GetDlgItem(window, 147), !running && !ring.live);
+    EnableWindow(GetDlgItem(window, 148), !running);
+    EnableWindow(GetDlgItem(window, 154), !running);
+    ShowWindow(GetDlgItem(window, 148), disk ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(GetDlgItem(window, 154), disk ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(GetDlgItem(window, 153), disk ? SW_HIDE : SW_SHOWNA);
+    ShowWindow(GetDlgItem(window, 107), disk ? SW_HIDE : SW_SHOWNA);
+    ShowWindow(GetDlgItem(window, 149), disk ? SW_SHOWNA : SW_HIDE);
+    SetDlgItemTextW(window, 152, disk ? L"Объём SSD" : L"Лимит ОЗУ");
+    WCHAR size[64];
+    if (ring.live) wcscpy_s(size, ARRAYSIZE(size), L"Запись сразу в файл");
+    else if (currentTuning().mode == RATE_QP) wcscpy_s(size, ARRAYSIZE(size), L"По сцене");
+    else StrFormat(size, disk ? L"≈ %u МБ" : L"На весь повтор нужно около %u МБ", bufferEstimate());
+    SetDlgItemTextW(window, disk ? 149 : 153, size);
+}
+
 static void controls(void) {
     CheckRadioButton(window, 137, 138, ring.live ? 138 : 137);
     EnableWindow(GetDlgItem(window, 137), !running && !saving);
@@ -268,6 +305,7 @@ static void controls(void) {
         EnableWindow(GetDlgItem(window, 106), FALSE);
         EnableWindow(GetDlgItem(window, 107), FALSE);
     }
+    storageControls();
     bool tuned = advanced[ring.live];
     CheckDlgButton(window,143,tuned);
     EnableWindow(GetDlgItem(window,143),!running);
@@ -299,6 +337,7 @@ static void controls(void) {
         if (ring.live) note = L"Запись на диск до остановки или заполнения диска.";
         if (tuned && custom[ring.live].mode == RATE_QP)
             note = L"CQP без лимита битрейта. Размер зависит от сцены.";
+        else if (!ring.live && useSSD) note = L"SSD · Временные файлы удаляются автоматически.";
         else if (!ring.live && bufferEstimate() > (UINT)limits[selected(107)])
             note = L"Мало ОЗУ для полной длины. Увеличьте лимит.";
         SetDlgItemTextW(window, 119, note);
@@ -306,8 +345,14 @@ static void controls(void) {
     refreshTray(NIM_MODIFY);
 }
 
+static void checkForeground(void) {
+    if (!games.pinned) sampleGame(NULL, desktop.monitor, replayTime());
+}
+
 static void stop(void) {
     if (running && ring.live && stream.ready) {
+        checkForeground();
+        assignGame(&ring);
         collectAudio();
         sendBatch(max(replayTime(), video.lastFrame + 1));
         feedback(L"Завершение записи…", false, false);
@@ -321,7 +366,14 @@ static void stop(void) {
     for (int i = 0; i < 2; i++) closeAudio(&inputs[i]);
     closeVideo(&video);
     clearClip(&ring);
+    closeCache();
     controls();
+}
+
+static void captureError(const WCHAR *error) {
+    if (cache.failed) error = L"Ошибка буфера SSD. Проверьте скорость и место на диске.";
+    stop();
+    notify(error, true);
 }
 
 static bool onFrame(ScreenCapture *source, ScreenCaptureFrame *frame) {
@@ -341,9 +393,6 @@ static void nameClip(Clip *clip) {
     StrFormat(name, L"%s-%04d%02d%02d-%02d%02d%02d-%03d", clip->live ? L"Recording" : L"Replay",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
     StrFormat(clip->path, L"%s\\%s.mp4", folder, name);
-    for (UINT n = 2; (saving && !_wcsicmp(clip->path, job.path)) ||
-         GetFileAttributesW(clip->path) != INVALID_FILE_ATTRIBUTES; ++n)
-        StrFormat(clip->path, L"%s\\%s-%u.mp4", folder, name, n);
 }
 
 static void start(void) {
@@ -367,8 +416,16 @@ static void start(void) {
     ring.fps = ring.tune.fps;
     ring.bitrate = ring.tune.mbps * 1000000;
     history = lengths[selected(106)] * 10000000LL;
-    limitBytes = (size_t)limits[selected(107)] << 20;
+    bool disk = !ring.live && useSSD;
+    limitBytes = disk ? SIZE_MAX : (size_t)limits[selected(107)] << 20;
     const WCHAR *error = L"Требуется видеокарта NVIDIA с драйвером и поддержкой NVENC.";
+    if (disk) {
+        SHCreateDirectoryExW(NULL, cacheFolder, NULL);
+        if (!openCache(cacheFolder)) {
+            error = L"Буфер SSD недоступен. Проверьте папку и место на диске.";
+            goto failed;
+        }
+    }
     if (!openDevice(&video)) goto failed;
     error = L"Источник недоступен. Выберите открытое окно или основной экран.";
     if (target && (!IsWindow(target) || IsIconic(target))) goto failed;
@@ -394,6 +451,8 @@ static void start(void) {
     }
     ring.session++;
     ring.end = 0;
+    games = (GameTracker){.pinned = target != NULL};
+    sampleGame(target, desktop.monitor, replayTime());
     if (ring.live) {
         error = L"Не удалось создать очередь записи.";
         stream.ready = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -450,7 +509,8 @@ static void save(void) {
         return;
     }
     if (!collectAudio()) {
-        notify(L"Ошибка записи звука. Проверьте устройства.", true);
+        if (cache.failed) captureError(NULL);
+        else notify(L"Ошибка записи звука. Проверьте устройства.", true);
         return;
     }
     INT64 end = replayTime();
@@ -475,6 +535,12 @@ static void save(void) {
         snapshot.video.head = p;
     }
     snapshot.end = max(end, snapshot.video.tail->time + 1);
+    if (!sealBlock()) {
+        captureError(NULL);
+        return;
+    }
+    checkForeground();
+    assignGame(&snapshot);
     nameClip(&snapshot);
     video.forceKey = true;
     retain(snapshot.video);
@@ -529,7 +595,7 @@ static void updateTime(void) {
     else if (!first && !video.lastFrame) wcscpy_s(text, ARRAYSIZE(text), L"Ожидание кадров…");
     else if (ring.live) StrFormat(text, L"На диск   %02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60);
     else if (pending) StrFormat(text, L"Повтор   %d:%02d  ·  Сохранение…", seconds/60, seconds%60);
-    else StrFormat(text, L"Повтор   %d:%02d  ·  %u МБ", seconds/60, seconds%60, (UINT)(used() >> 20));
+    else StrFormat(text, L"Повтор   %d:%02d  ·  %s  %u МБ", seconds/60, seconds%60, useSSD ? L"SSD" : L"ОЗУ", (UINT)(used() >> 20));
     InvalidateRect(GetDlgItem(window, 123), NULL, FALSE);
     SetDlgItemTextW(window, 101, text);
 }
@@ -537,9 +603,9 @@ static void updateTime(void) {
 static void tick(void) {
     static INT64 last;
     if (!running) return;
-    if (!collectAudio()) {
-        stop();
-        notify(L"Устройство звука отключено. Включите запись заново.", true);
+    if (cache.folder[0]) reapWrites();
+    if (cache.failed || !collectAudio()) {
+        captureError(L"Устройство звука отключено. Включите запись заново.");
         return;
     }
     if (ring.live) {
@@ -568,6 +634,7 @@ static void tick(void) {
     INT64 t = now();
     if (t - last < 5000000) return;
     last = t;
+    checkForeground();
     t = replayTime();
     trim(t);
     if (IsWindowVisible(window)) updateTime();
@@ -631,20 +698,14 @@ static INT_PTR CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         InterlockedExchange(&desktop.pending, 0);
         if (running && desktop.thread) {
             const WCHAR *error = sampleDesktop();
-            if (error) {
-                stop();
-                notify(error, true);
-            }
+            if (error) captureError(error);
         }
         return TRUE;
     case WM_TIMER:
         tick();
         return TRUE;
     case WM_FAILURE:
-        if (running) {
-            stop();
-            notify((const WCHAR*)l, true);
-        }
+        if (running) captureError((const WCHAR*)l);
         return TRUE;
     case WM_SAVED: {
         saving = false;
@@ -656,8 +717,11 @@ static INT_PTR CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         if (!running) controls();
         else EnableWindow(GetDlgItem(window, 117), TRUE);
         WCHAR text[200];
-        if (SUCCEEDED((HRESULT)w))
-            StrFormat(text, job.live ? L"Запись сохранена  ·  %s" : L"Повтор сохранён  ·  %s", wcsrchr(job.path, L'\\') + 1);
+        if (SUCCEEDED((HRESULT)w) && !job.game[0])
+            StrFormat(text, L"Сохранено в общей папке  ·  %s", wcsrchr(job.path, L'\\') + 1);
+        else if (SUCCEEDED((HRESULT)w))
+            StrFormat(text, job.live ? L"Запись сохранена  ·  %s\\%s" : L"Повтор сохранён  ·  %s\\%s",
+                job.game, wcsrchr(job.path, L'\\') + 1);
         else if ((HRESULT)w == HRESULT_FROM_WIN32(ERROR_NO_DATA))
             StrFormat(text, L"Нет кадров. Файл не создан.");
         else StrFormat(text, L"Ошибка 0x%08X. Проверьте папку и место на диске.", (UINT)w);
@@ -682,6 +746,12 @@ static INT_PTR CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         return TRUE;
     case WM_COMMAND:
         if (exiting) return TRUE;
+        if (!running && !ring.live && HIWORD(w) == BN_CLICKED && (LOWORD(w) == 146 || LOWORD(w) == 147)) {
+            useSSD = LOWORD(w) == 147;
+            controls();
+            saveSettings();
+            return TRUE;
+        }
         if (!running && HIWORD(w)==BN_CLICKED && (LOWORD(w)==143 || LOWORD(w)==144)) {
             bool enable = IsDlgButtonChecked(hwnd,143) != 0;
             if (!enable || DialogBoxParamW(GetModuleHandleW(NULL),MAKEINTRESOURCE(300),hwnd,advancedProc,0)==IDOK) {
@@ -729,7 +799,8 @@ static INT_PTR CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
                 SetDlgItemTextW(window, 119, L"Клавиша или кнопка мыши 3–5. Esc — отмена.");
             }
             break;
-        case 115: browse(); break;
+        case 148: case 154: if (!running) browse(true); break;
+        case 115: browse(false); break;
         case 117:
             if (!ring.live) { save(); break; }
             // fall through

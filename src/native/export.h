@@ -32,14 +32,44 @@ done:
     return hr;
 }
 
+// One reusable packet buffer per export. Only the export thread waits for disk I/O.
+typedef struct {
+    BYTE *data;
+    DWORD capacity;
+    HRESULT error;
+} PacketReader;
+
+static const BYTE *packetData(PacketReader *reader, Packet *p) {
+    if (!p->block) return p->data;
+    DiskBlock *b = p->block;
+    if (reader->capacity < p->size) {
+        BYTE *data = realloc(reader->data, p->size);
+        if (!data) {
+            reader->error = E_OUTOFMEMORY;
+            return NULL;
+        }
+        reader->capacity = p->size;
+        reader->data = data;
+    }
+    DWORD bytes;
+    OVERLAPPED pos = {.Offset = p->offset};
+    if (WaitForSingleObject(b->ready, INFINITE) != WAIT_OBJECT_0 || !b->written ||
+        !ReadFile(b->file, reader->data, p->size, &bytes, &pos) || bytes != p->size) {
+        reader->error = HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+        return NULL;
+    }
+    return reader->data;
+}
+
 // Mix by QPC timestamps. Loopback can stop producing packets during silence.
-static void mix(Queue q, Packet **cursor, INT64 origin, INT64 offset, int count, int *sum) {
+static void mix(Queue q, Packet **cursor, INT64 origin, INT64 offset, int count, int *sum, PacketReader *reader) {
     while (*cursor) {
         Packet *p = *cursor;
         INT64 position = (p->time - origin) * 48000 / 10000000 - offset;
         if (position >= count) break;
         int frames = p->size / 4;
-        const short *samples = (const short*)p->data;
+        const short *samples = (const short*)packetData(reader, p);
+        if (!samples) return;
         int end = (int)min(count, position + frames);
         for (int j = (int)max(0, position) * 2; j < end * 2; j++)
             sum[j] += samples[j - position * 2] * p->volume;
@@ -52,6 +82,7 @@ static void mix(Queue q, Packet **cursor, INT64 origin, INT64 offset, int count,
 typedef struct {
     DenoiseState *net;
     float level;
+    PacketReader *reader;
 } MicFilter;
 
 static void filterMic(MicFilter *filter, Queue q, Packet **cursor, INT64 origin,
@@ -59,7 +90,7 @@ static void filterMic(MicFilter *filter, Queue q, Packet **cursor, INT64 origin,
     int stereo[960] = {0};
     float mono[480];
     if (offset < total)
-        mix(q, cursor, origin, offset, (int)min(480, total-offset), stereo);
+        mix(q, cursor, origin, offset, (int)min(480, total-offset), stereo, filter->reader);
     for (int i = 0; i < 480; ++i) mono[i] = (stereo[2*i] + stereo[2*i+1]) / 200.0f;
     float speech = rnnoise_process_frame(filter->net, filtered, mono);
     // Soften residual hiss in pauses. Recover within one block at speech onset.
@@ -71,7 +102,8 @@ static void filterMic(MicFilter *filter, Queue q, Packet **cursor, INT64 origin,
 }
 
 static HRESULT mux(Clip *clip, WCHAR *path) {
-    MicFilter filter = {.level = 1.0f};
+    PacketReader reader = {0};
+    MicFilter filter = {.level = 1.0f, .reader = &reader};
     IMFSinkWriter *writer = NULL;
     IMFMediaType *videoType = NULL, *audioType = NULL, *input = NULL;
     DWORD vi, ai = 0;
@@ -134,7 +166,9 @@ static HRESULT mux(Clip *clip, WCHAR *path) {
         Packet *next = p == clip->video.tail ? NULL : p->next;
         INT64 end = next ? next->time : max(clip->end, p->time + 1);
         INT64 total = clip->end ? (max(clip->end,clip->video.tail->time+1) - origin) * 48000 / 10000000 : INT64_MAX;
-        CHECK(writeSample(writer, vi, p->data, p->size, p->time - origin, end - p->time, p->key));
+        const BYTE *frame = packetData(&reader, p);
+        CHECK(reader.error);
+        CHECK(writeSample(writer, vi, frame, p->size, p->time - origin, end - p->time, p->key));
         INT64 frames = (end - origin) * 48000 / 10000000;
         while (audio && offset < frames) {
             int sum[4096], mic[4096];
@@ -142,14 +176,15 @@ static HRESULT mux(Clip *clip, WCHAR *path) {
             int count = filter.net ? (int)min(480, total - offset) : (int)min(2048, frames - offset);
             memset(sum, 0, count * 2 * sizeof(int));
             if (!filter.net) memset(mic, 0, count * 2 * sizeof(int));
-            mix(clip->sound[0], &cursor[0], origin, offset, count, sum);
+            mix(clip->sound[0], &cursor[0], origin, offset, count, sum, &reader);
             if (filter.net) {
                 filterMic(&filter, clip->sound[1], &cursor[1], micOrigin, offset+480, total, voice);
                 for (int j = 0; j < count; ++j) {
                     int sample = (int)(voice[j] * 100.0f);
                     mic[j*2] = mic[j*2+1] = sample;
                 }
-            } else mix(clip->sound[1], &cursor[1], micOrigin, offset, count, mic);
+            } else mix(clip->sound[1], &cursor[1], micOrigin, offset, count, mic, &reader);
+            CHECK(reader.error);
             renderAudio(&dsp, t, sum, mic, samples, count);
             INT64 time = offset * 10000000 / 48000;
             offset += count;
@@ -164,6 +199,7 @@ static HRESULT mux(Clip *clip, WCHAR *path) {
     }
     CHECK(IMFSinkWriter_Finalize(writer));
 done:
+    free(reader.data);
     if (filter.net) rnnoise_destroy(filter.net);
     if (input) IMFMediaType_Release(input);
     if (audioType) IMFMediaType_Release(audioType);
@@ -172,9 +208,46 @@ done:
     return hr;
 }
 
+// A recording may start before the game launches. Route the finished MP4
+// after the final batch, without copying or re-encoding its contents.
+static HRESULT finishClip(Clip *clip, const WCHAR *tmp) {
+    WCHAR dir[MAX_PATH], dest[MAX_PATH];
+    const WCHAR *file = wcsrchr(clip->path, L'\\');
+    if (!file || wcslen(file) < 5 || wcslen(clip->path) > MAX_PATH-20) return E_INVALIDARG;
+    size_t root = file - clip->path;
+    size_t room = MAX_PATH - wcslen(clip->path) - 8; // separator, -9999, terminator
+    cleanGameName(clip->game, min(room, GAME_NAME_CAP-1));
+    wcsncpy_s(dir, MAX_PATH, clip->path, root+1);
+    wcscat_s(dir, MAX_PATH, clip->game);
+    CreateDirectoryW(dir, NULL);
+    DWORD attrs = GetFileAttributesW(dir);
+    if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY)
+        dir[root] = 0;
+    for (;;) {
+        for (int n = 1; n <= 9999; ++n) {
+            if (n == 1) swprintf_s(dest, MAX_PATH, L"%s%s", dir, file);
+            else swprintf_s(dest, MAX_PATH, L"%s%.*s-%d.mp4", dir, (int)wcslen(file)-4, file, n);
+            if (MoveFileW(tmp, dest)) {
+                if (!dir[root]) clip->game[0] = 0;
+                wcscpy_s(clip->path, MAX_PATH, dest);
+                return S_OK;
+            }
+            DWORD error = GetLastError();
+            if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS) continue;
+            if (!dir[root]) return HRESULT_FROM_WIN32(error);
+            break;
+        }
+        // Keep the video in the chosen root if the game folder is blocked.
+        if (!dir[root]) return HRESULT_FROM_WIN32(ERROR_FILE_EXISTS);
+        dir[root] = 0;
+    }
+}
+
 static HRESULT exportClip(Clip *clip) {
     WCHAR tmp[MAX_PATH];
-    swprintf_s(tmp, MAX_PATH, L"%s.tmp.mp4", clip->path);
+    if (_snwprintf_s(tmp, MAX_PATH, _TRUNCATE, L"%s.%u.tmp.mp4", clip->path, GetCurrentProcessId()) < 0)
+        return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+    if (GetFileAttributesW(tmp) != INVALID_FILE_ATTRIBUTES) return HRESULT_FROM_WIN32(ERROR_FILE_EXISTS);
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hr)) return hr;
     hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
@@ -182,7 +255,7 @@ static HRESULT exportClip(Clip *clip) {
         hr = mux(clip, tmp);
         MFShutdown();
         if (SUCCEEDED(hr)) {
-            if (!MoveFileW(tmp, clip->path)) hr = HRESULT_FROM_WIN32(GetLastError());
+            hr = finishClip(clip, tmp);
         } else if (!clip->live || hr == HRESULT_FROM_WIN32(ERROR_NO_DATA)) DeleteFileW(tmp);
     }
     CoUninitialize();

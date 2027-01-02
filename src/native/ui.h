@@ -111,7 +111,7 @@ static void drawControl(HWND control, HDC dc) {
     COLORREF surface = hover ? HOVER : PANEL;
     COLORREF edge = focus ? ACCENT : hover ? MUTED : LINE;
     COLORREF color = active ? INK : LABEL;
-    if ((id >= 130 && id <= 134) || id == 137 || id == 138) {
+    if ((id >= 130 && id <= 134) || id == 137 || id == 138 || id == 146 || id == 147) {
         checked = SendMessageW(control, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (checked) surface = RGB(36,50,16);
         box(dc, r, surface, focus ? INK : surface, 1);
@@ -185,7 +185,7 @@ static void drawControl(HWND control, HDC dc) {
         box(dc, thumb, checked ? BG : INK, checked ? BG : INK, px(12));
         r.left += px(36);
         label(dc, r, text, focus ? ACCENT : color, DT_END_ELLIPSIS);
-    } else if (id == 116) {
+    } else if (id == 116 || id == 148) {
         COLORREF stroke = hover || focus ? ACCENT : LABEL;
         RECT tab = {0, middle-px(6), px(8), middle-px(1)};
         RECT body = {0, middle-px(4), px(17), middle+px(7)};
@@ -202,7 +202,7 @@ static void drawControl(HWND control, HDC dc) {
         } else if (id == 118) {
             edge = hover ? INK : LABEL;
         } else if (!active) color = MUTED;
-        if (id != 115 || hover || focus) box(dc, r, surface, edge, px(3));
+        if ((id != 115 && id != 154) || hover || focus) box(dc, r, surface, edge, px(3));
         else color = ACCENT;
         SelectObject(dc, strong);
         if (pressed) OffsetRect(&r, 0, 1);
@@ -279,6 +279,10 @@ static void initAppearance(void) {
     style.lfWeight = FW_NORMAL;
     hintFont = CreateFontIndirectW(&style);
     SendDlgItemMessageW(window, 119, WM_SETFONT, (WPARAM)hintFont, FALSE);
+    SendDlgItemMessageW(window, 153, WM_SETFONT, (WPARAM)hintFont, FALSE);
+    SendDlgItemMessageW(window, 149, WM_SETFONT, (WPARAM)hintFont, FALSE);
+    for (int id = 146; id <= 148; ++id) SetWindowSubclass(GetDlgItem(window, id), controlProc, 1, 0);
+    SetWindowSubclass(GetDlgItem(window, 154), controlProc, 1, 0);
     for (int id = 102; id <= 144; ++id) {
         HWND child = GetDlgItem(window, id);
         if (!child || id == 119 || id == 135 || id == 136 || (id > 120 && id != 125 && id < 130)) continue;

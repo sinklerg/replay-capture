@@ -33,6 +33,7 @@ static bool sendBatch(INT64 end) {
     AcquireSRWLockExclusive(&stream.lock);
     movePackets(&stream.pending, &ring);
     stream.pending.end = end;
+    if (end) wcscpy_s(stream.pending.game, GAME_NAME_CAP, ring.game);
     size_t waiting = stream.pending.video.bytes + stream.pending.sound[0].bytes + stream.pending.sound[1].bytes;
     ReleaseSRWLockExclusive(&stream.lock);
     SetEvent(stream.ready);
@@ -44,6 +45,7 @@ static void receiveBatch(Clip *out) {
     AcquireSRWLockExclusive(&stream.lock);
     movePackets(out, &stream.pending);
     out->end = stream.pending.end;
+    if (out->end) wcscpy_s(out->game, GAME_NAME_CAP, stream.pending.game);
     ReleaseSRWLockExclusive(&stream.lock);
 }
 

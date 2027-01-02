@@ -34,5 +34,5 @@ rc.exe /nologo /fo "$obj\app.res" app.rc
 if ($LASTEXITCODE) { exit 1 }
 cl.exe /nologo /utf-8 /std:c11 /experimental:c11atomics /O1 /W3 /MT /DNDEBUG /Fo"$obj\app.obj" /Fe"$out\ReplayCapture.exe" app.c "$obj\app.res" @objects /link /SUBSYSTEM:WINDOWS /MANIFEST:NO /OPT:REF /OPT:ICF /INCREMENTAL:NO @libs
 if ($LASTEXITCODE) { exit 1 }
-makensis.exe /V2 setup.nsi
+makensis.exe /V2 /INPUTCHARSET UTF8 setup.nsi
 exit $LASTEXITCODE

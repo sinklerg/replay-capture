@@ -1,6 +1,10 @@
+#include "cache.h"
+
 // The capture thread owns each queue. Export retains only the selected packets.
 typedef struct Packet {
     struct Packet *next;
+    DiskBlock *block;
+    DWORD offset;
     LONG refs;
     INT64 time;
     DWORD size;
@@ -21,6 +25,8 @@ typedef struct {
     int micMs;
 } Tuning;
 
+#define GAME_NAME_CAP 81
+
 static Tuning defaults(void) {
     return (Tuning){.preset=5, .fps=60, .mbps=50, .peak=75, .qp=20, .keyMs=1000, .aq=7, .aac=160};
 }
@@ -33,6 +39,7 @@ typedef struct {
     bool denoise, live;
     UINT session;
     INT64 end;
+    WCHAR game[GAME_NAME_CAP];
     WCHAR path[MAX_PATH];
 } Clip;
 
@@ -52,16 +59,26 @@ static INT64 replayTime(void) {
 }
 
 static bool append(Queue *q, INT64 time, bool key, const void *data, DWORD size) {
-    Packet *p = malloc(sizeof(Packet) + size);
+    bool disk = cache.folder[0] && !ring.live;
+    if (disk && !reserveBlock(size)) return false;
+    Packet *p = malloc(sizeof(Packet) + (disk ? 0 : size));
     if (!p) return false;
+    p->block = disk ? cache.active : NULL;
     p->refs = 1;
     p->time = time;
     p->key = key;
     p->volume = 100;
     p->size = size;
     p->next = NULL;
-    if (data) memcpy(p->data, data, size);
-    else memset(p->data, 0, size);
+    BYTE *dest = p->data;
+    if (p->block) {
+        InterlockedIncrement(&p->block->refs);
+        p->offset = p->block->size;
+        dest = p->block->data + p->offset;
+        p->block->size += size;
+    }
+    if (data) memcpy(dest, data, size);
+    else memset(dest, 0, size);
     if (q->tail) q->tail->next = p;
     else q->head = p;
     q->tail = p;
@@ -74,7 +91,10 @@ static void pop(Queue *q) {
     if (p == q->tail) q->tail = q->head = NULL;
     else q->head = p->next;
     q->bytes -= sizeof(Packet) + p->size;
-    if (!InterlockedDecrement(&p->refs)) free(p);
+    if (!InterlockedDecrement(&p->refs)) {
+        releaseBlock(p->block);
+        free(p);
+    }
 }
 
 static void clearClip(Clip *clip) {
